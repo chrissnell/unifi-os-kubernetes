@@ -61,6 +61,10 @@ securityContext:
       - NET_ADMIN
       - NET_RAW
 
+# Optional container command override. Only needed for the unprivileged profile
+# (see examples/unprivileged.yaml); leave empty to use the image entrypoint.
+command: []
+
 # Data volumes. UOS state is split across several paths; we expose two PVCs
 # so the database can be sized, snapshotted, and restored independently of
 # everything else.
