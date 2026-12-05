@@ -124,7 +124,7 @@ snapshotted, and restored independently:
 
 ### Container requirements
 
-Because UOS runs systemd, the container needs:
+Because UOS runs systemd, the container needs, by default:
 
 - `cgroupns=host` (or `--cgroup=host` in compose).
 - `securityContext.privileged: true` and `NET_ADMIN` + `NET_RAW` caps.
@@ -133,6 +133,25 @@ Because UOS runs systemd, the container needs:
   `/var/opt/unifi/tmp`.
 
 The chart wires all of this for you.
+
+#### Running without `privileged`
+
+`examples/unprivileged.yaml` runs UOS without a privileged container. It adds
+only `SYS_ADMIN`, keeps the default seccomp profile, drops the host cgroup
+mount, and remounts the pod's own cgroup read-write before systemd starts:
+
+```bash
+helm install uos ./chart -f examples/unprivileged.yaml
+```
+
+Tested with UOS 5.1.42 on Talos 1.14.5 (containerd 2.3.7, cgroup v2). Other
+runtimes and cgroup v1 hosts are currently untested. The namespace still needs
+Pod Security `privileged` (or equivalent), because baseline does not allow
+`SYS_ADMIN`.
+
+Do not set `allowPrivilegeEscalation: false`. UOS's services use sudo and user
+switching internally, and under `no_new_privs` the Network app and `ulp-go` fail
+to start.
 
 ## Ports
 

@@ -91,3 +91,28 @@ jobs:
             exit 1
           fi
           echo "service metadata merge OK"
+
+      - name: Render the unprivileged profile
+        # Pins examples/unprivileged.yaml: no privileged container and no host
+        # mounts, SYS_ADMIN as the only added capability, and the cgroup remount
+        # as the command. The default render must stay privileged.
+        run: |
+          set -euo pipefail
+          helm template unifi chart/ -f examples/unprivileged.yaml > /tmp/render-unprivileged.yaml
+
+          if grep -qE 'privileged: true|hostPath:' /tmp/render-unprivileged.yaml; then
+            echo "unprivileged profile renders a privileged container or a hostPath" >&2
+            exit 1
+          fi
+          grep -qE '^ +- SYS_ADMIN$' /tmp/render-unprivileged.yaml \
+            || { echo "SYS_ADMIN missing from the unprivileged profile" >&2; exit 1; }
+          if grep -qE '^ +- (NET_ADMIN|NET_RAW)$' /tmp/render-unprivileged.yaml; then
+            echo "unprivileged profile still adds NET_ADMIN or NET_RAW" >&2
+            exit 1
+          fi
+          grep -qF 'mount -o remount,bind,rw /sys/fs/cgroup' /tmp/render-unprivileged.yaml \
+            || { echo "cgroup remount command missing" >&2; exit 1; }
+
+          grep -q 'privileged: true' /tmp/render-default.yaml \
+            || { echo "default render is no longer privileged" >&2; exit 1; }
+          echo "unprivileged profile OK"
