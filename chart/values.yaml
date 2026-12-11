@@ -346,6 +346,7 @@ offsiteBackup:
   metrics:
     pushgateway:
       # Prometheus Pushgateway URL. Empty means no push.
+      # Stored in plain text in the CronJob, so don't put credentials in it.
       url: ""
       job: unifi_offsite_backup
   image:

@@ -459,9 +459,10 @@ export RCLONE_CONFIG_S3_ENDPOINT='https://<account-id>.r2.cloudflarestorage.com'
 rclone lsf -R s3:unifi-backups/unifi/autobackup/
 rclone copy s3:unifi-backups/unifi/autobackup/<file>.unf ./
 
-# With encryption (add RCLONE_CONFIG_CRYPT_PASSWORD2 if you set a salt):
+# With encryption (set RCLONE_CONFIG_CRYPT_PASSWORD2 the same way if you set a salt):
 export RCLONE_CONFIG_CRYPT_TYPE=crypt RCLONE_CONFIG_CRYPT_REMOTE=s3:unifi-backups/unifi
-export RCLONE_CONFIG_CRYPT_PASSWORD="$(rclone obscure '<crypt password>')"
+read -rs CRYPT_PW   # type the crypt password, then Enter
+export RCLONE_CONFIG_CRYPT_PASSWORD="$(printf %s "$CRYPT_PW" | rclone obscure -)"
 rclone lsf -R crypt:autobackup/
 rclone copy crypt:autobackup/<file>.unf ./
 ```
