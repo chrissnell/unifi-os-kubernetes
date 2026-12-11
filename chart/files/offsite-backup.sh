@@ -68,10 +68,12 @@ on_exit() {
 	rc=$?
 	trap - EXIT
 	if [ -n "${PUSHGATEWAY_URL:-}" ]; then
+		url_safe=${PUSHGATEWAY_URL#*://}
+		url_safe=${url_safe#*@}
 		if push_metrics "$rc"; then
-			log "pushed metrics to $PUSHGATEWAY_URL"
+			log "pushed metrics to $url_safe"
 		else
-			log "WARNING: failed to push metrics to $PUSHGATEWAY_URL"
+			log "WARNING: failed to push metrics to $url_safe"
 		fi
 	fi
 	exit "$rc"

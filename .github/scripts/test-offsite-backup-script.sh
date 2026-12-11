@@ -12,12 +12,14 @@ pushgateway_image=prom/pushgateway:v1.11.4
 [ -f "$script" ] || { echo "missing $script" >&2; exit 1; }
 
 work=$(mktemp -d)
+chmod a+rx "$work"
 net="offsite-smoke-$$"
 pgw="$net-pgw"
 cleanup() {
 	docker rm -f "$pgw" >/dev/null 2>&1 || true
 	docker network rm "$net" >/dev/null 2>&1 || true
-	rm -rf "$work"
+	docker run --rm -v "$work:/w" --entrypoint /bin/sh "$image" -c 'rm -rf /w/*' >/dev/null 2>&1 || true
+	rm -rf "$work" || true
 }
 trap cleanup EXIT
 failures=0
@@ -35,13 +37,16 @@ new_case() {
 	src="$work/$1/src"
 	dest="$work/$1/dest"
 	mkdir -p "$src" "$dest/bucket/unifi"
+	chmod -R a+rwX "$work/$1"
 }
 
 # run_script NAME [docker args...]: sets $status, log in $work/NAME.log.
+# The container runs as 65534: open up what the host created, skip what it owns.
 run_script() {
 	local name=$1
 	shift
-	chmod -R a+rwX "$work"
+	chmod -R a+rwX "$src"
+	find "$dest" -user "$(id -u)" -exec chmod a+rwX {} +
 	set +e
 	docker run --rm --network "$net" --user 65534:65534 --read-only --tmpfs /tmp \
 		-v "$script:/scripts/offsite-backup.sh:ro" \
@@ -102,6 +107,7 @@ echo stale >"$dest/bucket/unifi/autobackup/stale.unf"
 make_old "$dest/bucket/unifi/autobackup/stale.unf"
 run_script retention -e OFFSITE_RETENTION_DAYS=90
 [ "$status" -eq 0 ] || fail retention "exit $status"
+grep -q 'uploaded 1 file(s)' "$work/retention.log" || fail retention "expected exactly one upload (old.unf must not be uploaded)"
 [ -f "$dest/bucket/unifi/autobackup/new.unf" ] || fail retention "new.unf not copied"
 [ ! -e "$dest/bucket/unifi/autobackup/old.unf" ] || fail retention "expired old.unf was uploaded"
 [ ! -e "$dest/bucket/unifi/autobackup/stale.unf" ] || fail retention "expired stale.unf was not pruned"
