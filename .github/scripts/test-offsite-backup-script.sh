@@ -46,6 +46,9 @@ run_script() {
 	local name=$1
 	shift
 	chmod -R a+rwX "$src"
+	if [ -n "${LOSTFOUND_PRIVATE:-}" ]; then
+		docker run --rm --user 0 -v "$src:/s" --entrypoint /bin/sh "$image" -c 'chown 0:0 /s/lost+found && chmod 700 /s/lost+found'
+	fi
 	find "$dest" -user "$(id -u)" -exec chmod a+rwX {} +
 	set +e
 	docker run --rm --network "$net" --user 65534:65534 --read-only --tmpfs /tmp \
@@ -96,6 +99,19 @@ run_script plain -e OFFSITE_RETENTION_DAYS=0
 [ "$status" -eq 0 ] || fail plain "exit $status"
 [ -f "$dest/bucket/unifi/autobackup/a.unf" ] || fail plain "a.unf not copied"
 [ -f "$dest/bucket/unifi/autobackup/autobackup_meta.json" ] || fail plain "autobackup_meta.json not copied"
+
+# ext4 volume root: lost+found is root-only and must be skipped, not fatal.
+new_case lostfound
+mkdir -p "$src/autobackup"
+echo one >"$src/autobackup/a.unf"
+mkdir "$src/lost+found"
+echo hidden >"$src/lost+found/x"
+LOSTFOUND_PRIVATE=1
+run_script lostfound -e OFFSITE_RETENTION_DAYS=0
+unset LOSTFOUND_PRIVATE
+[ "$status" -eq 0 ] || fail lostfound "exit $status"
+[ -f "$dest/bucket/unifi/autobackup/a.unf" ] || fail lostfound "a.unf not copied"
+if find "$dest" -name 'lost+found' | grep -q .; then fail lostfound "lost+found reached the remote"; fi
 
 # Retention: expired local files are not uploaded, expired remote files are pruned.
 new_case retention

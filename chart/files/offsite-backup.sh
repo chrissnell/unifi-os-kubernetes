@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copies UniFi Network autobackups from /backup-src to the offsite remote.
 # Configured entirely through env by templates/cronjob-offsite-backup.yaml.
-# shellcheck disable=SC2329 # functions run from the EXIT trap
+# shellcheck disable=SC2317,SC2329 # functions run from the EXIT trap
 # shellcheck disable=SC3040 # busybox ash (the rclone image's sh) supports pipefail
 set -euo pipefail
 
@@ -80,7 +80,7 @@ on_exit() {
 }
 trap on_exit EXIT
 
-local_files=$(find "$src" -type f | wc -l)
+local_files=$(find "$src" -path "$src/lost+found" -prune -o -type f -print | wc -l)
 if [ "$local_files" -eq 0 ]; then
 	log "ERROR: no files under $src; wrong volume, or UniFi has never written an autobackup"
 	exit 1
@@ -109,7 +109,7 @@ else
 	set --
 fi
 # JSON log so the final stats line can be read back for metrics.
-rclone copy "$src" "$dest" -v --use-json-log --stats 1h "$@" 2>&1 | tee "$copy_log"
+rclone copy "$src" "$dest" --exclude '/lost+found/**' -v --use-json-log --stats 1h "$@" 2>&1 | tee "$copy_log"
 stats=$(awk '/"stats":\{/ { line = $0 } END { print line }' "$copy_log")
 transferred_files=$(json_num transfers "$stats")
 transferred_bytes=$(json_num bytes "$stats")
