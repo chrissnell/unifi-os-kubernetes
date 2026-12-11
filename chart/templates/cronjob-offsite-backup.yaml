@@ -10,6 +10,9 @@
 {{- if and $ob.encryption.enabled (not $ob.encryption.passwordKey) }}
 {{- fail "offsiteBackup.encryption.passwordKey is required when offsiteBackup.encryption.enabled is true" }}
 {{- end }}
+{{- if not (regexMatch "^-?[0-9]+$" (toString $ob.retentionDays)) }}
+{{- fail "offsiteBackup.retentionDays must be a whole number of days" }}
+{{- end }}
 {{- $retention := int $ob.retentionDays -}}
 {{- if and (ne $retention 0) (lt $retention 8) }}
 {{- fail "offsiteBackup.retentionDays must be 0 or at least 8: UniFi makes autobackups weekly, so a shorter window fails healthy runs" }}
@@ -20,7 +23,7 @@
 {{- if not (or $p.backups.enabled $p.data.enabled) }}
 {{- fail "offsiteBackup requires persistence.backups.enabled or persistence.data.enabled: no volume holds the autobackups" }}
 {{- end }}
-{{- $name := printf "%s-offsite-backup" (include "unifi-os-server.fullname" .) | trunc 52 | trimSuffix "-" -}}
+{{- $name := printf "%s-offsite-backup" (include "unifi-os-server.fullname" . | trunc 37 | trimSuffix "-") -}}
 {{- $prefix := trimAll "/" (default "" $ob.prefix) -}}
 {{- $remote := printf "s3:%s" $ob.bucket -}}
 {{- if $prefix }}
@@ -85,6 +88,10 @@ spec:
                   topologyKey: kubernetes.io/hostname
           {{- with .Values.tolerations }}
           tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           containers:

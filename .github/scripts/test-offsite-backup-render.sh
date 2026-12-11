@@ -184,6 +184,41 @@ render secctx.yaml --set offsiteBackup.securityContext.runAsUser=0
 eq secctx.yaml "$CTR | .securityContext.runAsUser" 0
 eq secctx.yaml "$CTR | .securityContext.runAsNonRoot" null
 
+# Affinity selector must match the UniFi pod's labels exactly.
+affinity_matches() {
+	local name=$1 f="$out/$1" want got
+	shift
+	helm template unifi "$chart" \
+		--set offsiteBackup.enabled=true --set offsiteBackup.bucket=unifi-bk \
+		--set offsiteBackup.credentials.existingSecret=unifi-offsite "$@" >"$f"
+	want=$(yq 'select(.kind == "Deployment" and .spec.template.metadata.labels."app.kubernetes.io/component" == "server") | .spec.template.metadata.labels | to_entries | sort_by(.key) | .[] | .key + "=" + .value' "$f")
+	got=$(yq "$POD | .affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchLabels | to_entries | sort_by(.key) | .[] | .key + \"=\" + .value" "$f")
+	if [[ -z "$want" || "$got" != "$want" ]]; then
+		printf 'FAIL [%s] affinity matchLabels differ from Deployment pod labels\n  got:  %q\n  want: %q\n' "$name" "$got" "$want" >&2
+		failures=$((failures + 1))
+	fi
+}
+affinity_matches affinity-default.yaml
+affinity_matches affinity-overrides.yaml --set nameOverride=foo --set fullnameOverride=bar
+
+# Long release names keep the -offsite-backup suffix.
+render longname.yaml --set fullnameOverride=abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefgh
+eq longname.yaml "$CJ | .metadata.name | test(\"-offsite-backup$\")" true
+eq longname.yaml "$CJ | .metadata.name | length <= 52" true
+
+# Chart-level imagePullSecrets reach the job pod.
+render pullsecrets.yaml --set 'imagePullSecrets[0].name=regcred'
+eq pullsecrets.yaml "$POD | .imagePullSecrets[0].name" regcred
+render nopullsecrets.yaml
+eq nopullsecrets.yaml "$POD | .imagePullSecrets" null
+
+# retentionDays accepts ints from --set and values files.
+printf 'offsiteBackup:\n  retentionDays: 30\n' >"$out/ret.values.yaml"
+render retention-file.yaml -f "$out/ret.values.yaml"
+eq retention-file.yaml "$(env_of OFFSITE_RETENTION_DAYS) | .value" 30
+render retention-90.yaml --set offsiteBackup.retentionDays=90
+eq retention-90.yaml "$(env_of OFFSITE_RETENTION_DAYS) | .value" 90
+
 # Render-time validation.
 base=(--set offsiteBackup.enabled=true)
 expect_fail "offsiteBackup.bucket is required" "${base[@]}" \
@@ -203,6 +238,12 @@ expect_fail "offsiteBackup.retentionDays must be 0 or at least 8" "${base[@]}" \
 expect_fail "offsiteBackup.retentionDays must be 0 or at least 8" "${base[@]}" \
 	--set offsiteBackup.bucket=unifi-bk --set offsiteBackup.credentials.existingSecret=unifi-offsite \
 	--set offsiteBackup.retentionDays=-1
+expect_fail "offsiteBackup.retentionDays must be a whole number of days" "${base[@]}" \
+	--set offsiteBackup.bucket=unifi-bk --set offsiteBackup.credentials.existingSecret=unifi-offsite \
+	--set-string offsiteBackup.retentionDays=90d
+expect_fail "offsiteBackup.retentionDays must be a whole number of days" "${base[@]}" \
+	--set offsiteBackup.bucket=unifi-bk --set offsiteBackup.credentials.existingSecret=unifi-offsite \
+	--set offsiteBackup.retentionDays=null
 expect_fail "offsiteBackup.metrics.pushgateway.job is required" "${base[@]}" \
 	--set offsiteBackup.bucket=unifi-bk --set offsiteBackup.credentials.existingSecret=unifi-offsite \
 	--set offsiteBackup.metrics.pushgateway.url=http://pgw:9091 --set-string offsiteBackup.metrics.pushgateway.job=
