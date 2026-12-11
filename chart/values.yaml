@@ -314,3 +314,54 @@ unifiExporter:
     limits:
       cpu: 200m
       memory: 256Mi
+
+# Copy the Network app's autobackups (/var/lib/unifi/backup) to an S3 or R2
+# bucket. See "Offsite backups" in the README.
+offsiteBackup:
+  enabled: false
+  # Daily. UniFi makes autobackups weekly, so a daily run picks up each new one
+  # within a day, whatever day and time UniFi uses.
+  schedule: "30 3 * * *"
+  timeZone: Etc/UTC
+  # Required. Files go to <bucket>/<prefix>/.
+  bucket: ""
+  prefix: unifi
+  # rclone S3 provider: Cloudflare, AWS, Minio, Other, ...
+  provider: Cloudflare
+  region: auto
+  # Delete offsite copies older than this many days. 0 keeps everything.
+  # Must be 0 or at least 8, because UniFi only backs up weekly.
+  retentionDays: 90
+  credentials:
+    # Required. An existing Secret in the release namespace.
+    existingSecret: ""
+    accessKeyIdKey: accessKeyId
+    secretAccessKeyKey: secretAccessKey
+    # Set to "" to leave out the endpoint (AWS).
+    endpointKey: endpoint
+  encryption:
+    enabled: false
+    # Empty uses credentials.existingSecret.
+    existingSecret: ""
+    passwordKey: cryptPassword
+    saltKey: ""
+  metrics:
+    pushgateway:
+      # Prometheus Pushgateway URL. Empty means no push.
+      # Stored in plain text in the CronJob, so don't put credentials in it.
+      url: ""
+      job: unifi_offsite_backup
+  image:
+    repository: rclone/rclone
+    tag: "1.76.1"
+    pullPolicy: IfNotPresent
+  startingDeadlineSeconds: 3600
+  # Also how long a run waits for the UniFi pod before failing.
+  activeDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  # Replaces the default: non-root (UID 65534), read-only root filesystem.
+  securityContext: {}
+  resources: {}
+  # Extra env, e.g. RCLONE_EXCLUDE.
+  extraEnv: []

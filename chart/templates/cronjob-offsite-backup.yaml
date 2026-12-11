@@ -1,0 +1,216 @@
+{{- if .Values.offsiteBackup.enabled }}
+{{- $ob := .Values.offsiteBackup -}}
+{{- $p := .Values.persistence -}}
+{{- if not $ob.bucket }}
+{{- fail "offsiteBackup.bucket is required when offsiteBackup.enabled is true" }}
+{{- end }}
+{{- if not $ob.credentials.existingSecret }}
+{{- fail "offsiteBackup.credentials.existingSecret is required when offsiteBackup.enabled is true" }}
+{{- end }}
+{{- if and $ob.encryption.enabled (not $ob.encryption.passwordKey) }}
+{{- fail "offsiteBackup.encryption.passwordKey is required when offsiteBackup.encryption.enabled is true" }}
+{{- end }}
+{{- if not (regexMatch "^-?[0-9]+$" (toString $ob.retentionDays)) }}
+{{- fail "offsiteBackup.retentionDays must be a whole number of days" }}
+{{- end }}
+{{- $retention := int $ob.retentionDays -}}
+{{- if and (ne $retention 0) (lt $retention 8) }}
+{{- fail "offsiteBackup.retentionDays must be 0 or at least 8: UniFi makes autobackups weekly, so a shorter window fails healthy runs" }}
+{{- end }}
+{{- if and $ob.metrics.pushgateway.url (not $ob.metrics.pushgateway.job) }}
+{{- fail "offsiteBackup.metrics.pushgateway.job is required when offsiteBackup.metrics.pushgateway.url is set" }}
+{{- end }}
+{{- if not (or $p.backups.enabled $p.data.enabled) }}
+{{- fail "offsiteBackup requires persistence.backups.enabled or persistence.data.enabled: no volume holds the autobackups" }}
+{{- end }}
+{{- $name := printf "%s-offsite-backup" (include "unifi-os-server.fullname" . | trunc 37 | trimSuffix "-") -}}
+{{- $prefix := trimAll "/" (default "" $ob.prefix) -}}
+{{- $remote := printf "s3:%s" $ob.bucket -}}
+{{- if $prefix }}
+{{- $remote = printf "%s/%s" $remote $prefix -}}
+{{- end }}
+{{- $cryptSecret := default $ob.credentials.existingSecret $ob.encryption.existingSecret -}}
+{{- $script := .Files.Get "files/offsite-backup.sh" -}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "unifi-os-server.labels" . | nindent 4 }}
+    app.kubernetes.io/component: offsite-backup
+data:
+  offsite-backup.sh: |
+{{ $script | indent 4 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "unifi-os-server.labels" . | nindent 4 }}
+    app.kubernetes.io/component: offsite-backup
+spec:
+  schedule: {{ $ob.schedule | quote }}
+  {{- with $ob.timeZone }}
+  timeZone: {{ . | quote }}
+  {{- end }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: {{ int $ob.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: {{ int $ob.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ int $ob.failedJobsHistoryLimit }}
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "unifi-os-server.labels" . | nindent 8 }}
+        app.kubernetes.io/component: offsite-backup
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: {{ int $ob.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "unifi-os-server.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: offsite-backup
+          annotations:
+            checksum/script: {{ $script | sha256sum | quote }}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          # Same node as the UniFi pod, so the RWO volume it holds can be attached here too.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      {{- include "unifi-os-server.selectorLabels" . | nindent 22 }}
+                      app.kubernetes.io/component: server
+                  topologyKey: kubernetes.io/hostname
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: rclone
+              image: {{ printf "%s:%s" $ob.image.repository $ob.image.tag | quote }}
+              imagePullPolicy: {{ $ob.image.pullPolicy }}
+              command: ["/bin/sh", "/scripts/offsite-backup.sh"]
+              workingDir: /tmp
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: TMPDIR
+                  value: /tmp
+                - name: RCLONE_CONFIG
+                  value: /dev/null
+                - name: RCLONE_CONFIG_S3_TYPE
+                  value: s3
+                - name: RCLONE_CONFIG_S3_PROVIDER
+                  value: {{ $ob.provider | quote }}
+                - name: RCLONE_CONFIG_S3_REGION
+                  value: {{ $ob.region | quote }}
+                - name: RCLONE_CONFIG_S3_ENV_AUTH
+                  value: "false"
+                - name: RCLONE_CONFIG_S3_ACL
+                  value: private
+                # Bucket-scoped tokens cannot HEAD or create buckets.
+                - name: RCLONE_CONFIG_S3_NO_CHECK_BUCKET
+                  value: "true"
+                - name: RCLONE_CONFIG_S3_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $ob.credentials.existingSecret | quote }}
+                      key: {{ $ob.credentials.accessKeyIdKey | quote }}
+                - name: RCLONE_CONFIG_S3_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $ob.credentials.existingSecret | quote }}
+                      key: {{ $ob.credentials.secretAccessKeyKey | quote }}
+                {{- if $ob.credentials.endpointKey }}
+                - name: RCLONE_CONFIG_S3_ENDPOINT
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $ob.credentials.existingSecret | quote }}
+                      key: {{ $ob.credentials.endpointKey | quote }}
+                {{- end }}
+                - name: OFFSITE_REMOTE
+                  value: {{ $remote | quote }}
+                - name: OFFSITE_RETENTION_DAYS
+                  value: {{ $retention | quote }}
+                - name: OFFSITE_ENCRYPT
+                  value: {{ if $ob.encryption.enabled }}"true"{{ else }}"false"{{ end }}
+                {{- if $ob.encryption.enabled }}
+                - name: RCLONE_CONFIG_CRYPT_TYPE
+                  value: crypt
+                - name: RCLONE_CONFIG_CRYPT_REMOTE
+                  value: {{ $remote | quote }}
+                - name: CRYPT_PASSWORD_PLAIN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $cryptSecret | quote }}
+                      key: {{ $ob.encryption.passwordKey | quote }}
+                {{- if $ob.encryption.saltKey }}
+                - name: CRYPT_SALT_PLAIN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $cryptSecret | quote }}
+                      key: {{ $ob.encryption.saltKey | quote }}
+                {{- end }}
+                {{- end }}
+                {{- with $ob.metrics.pushgateway.url }}
+                - name: PUSHGATEWAY_URL
+                  value: {{ . | quote }}
+                - name: PUSHGATEWAY_JOB
+                  value: {{ $ob.metrics.pushgateway.job | quote }}
+                - name: PUSHGATEWAY_NAMESPACE
+                  value: {{ $.Release.Namespace | quote }}
+                - name: PUSHGATEWAY_INSTANCE
+                  value: {{ $.Release.Name | quote }}
+                {{- end }}
+                {{- with $ob.extraEnv }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
+              {{- with $ob.resources }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              securityContext:
+                {{- if $ob.securityContext }}
+                {{- toYaml $ob.securityContext | nindent 16 }}
+                {{- else }}
+                runAsNonRoot: true
+                runAsUser: 65534
+                runAsGroup: 65534
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+                {{- end }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+                - name: backup-src
+                  mountPath: /backup-src
+                  readOnly: true
+                  {{- if not $p.backups.enabled }}
+                  subPath: unifi/backup
+                  {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $name }}
+            - name: tmp
+              emptyDir: {}
+            - name: backup-src
+              persistentVolumeClaim:
+                claimName: {{ if $p.backups.enabled }}{{ include "unifi-os-server.backupsPVC" . }}{{ else }}{{ include "unifi-os-server.dataPVC" . }}{{ end }}
+                readOnly: true
+{{- end }}
