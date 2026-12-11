@@ -2,13 +2,15 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add an optional, default-off `offsiteBackup` CronJob to the chart that rclone-copies the UniFi Network app autobackups (`/var/lib/unifi/backup`) to an S3-compatible bucket (Cloudflare R2 first-class), with optional rclone crypt and age-based pruning, documented in README.md.
+**Goal:** Add an optional, default-off `offsiteBackup` CronJob to the chart that rclone-copies the UniFi Network app autobackups (`/var/lib/unifi/backup`) to an S3-compatible bucket (Cloudflare R2 first-class), with optional rclone crypt, age-based pruning, and optional Pushgateway metrics, documented in README.md.
 
-**Architecture:** One template (`chart/templates/cronjob-offsite-backup.yaml`) renders a ConfigMap holding `chart/files/offsite-backup.sh` and a CronJob that runs it in the pinned `rclone/rclone` image. rclone is configured only through `RCLONE_CONFIG_<REMOTE>_*` env with `RCLONE_CONFIG=/dev/null`. Credentials come from an existing Secret. The job mounts the autobackup volume read-only and uses a required `podAffinity` to the UniFi pod so it can attach the same RWO volume.
+**Architecture:** One template (`chart/templates/cronjob-offsite-backup.yaml`) renders a ConfigMap holding `chart/files/offsite-backup.sh` and a CronJob that runs it in the pinned `rclone/rclone` image. rclone is configured only through `RCLONE_CONFIG_<REMOTE>_*` env with `RCLONE_CONFIG=/dev/null`. Credentials come from an existing Secret. The job mounts the autobackup volume read-only and uses a required `podAffinity` to the UniFi pod so it can attach the same RWO volume. UniFi autobackups are weekly; the job runs daily. When `metrics.pushgateway.url` is set, an EXIT trap in the script POSTs gauges to a Pushgateway after every run.
 
-**Tech Stack:** Helm 3 templates, rclone 1.76.1 (Alpine/busybox image), POSIX/busybox `sh`, bash + mikefarah `yq` v4 for test scripts, GitHub Actions.
+**Tech Stack:** Helm 3 templates, rclone 1.76.1 (Alpine/busybox image), POSIX/busybox `sh` and busybox `wget`, bash + mikefarah `yq` v4 for test scripts, Prometheus Pushgateway v1.11.4 (tests only), GitHub Actions.
 
-**Source of truth:** `docs/superpowers/specs/2026-12-08-offsite-s3-backup-design.md`. Read it before starting.
+**Source of truth:** `docs/superpowers/specs/2026-12-08-offsite-s3-backup-design.md` (revised 2026-12-10 with the user's decisions: safety skip fails the run, weekly source cadence, Pushgateway metrics). Read it before starting.
+
+**README style (user requirement):** succinct, plain English, short sentences, no design rationale. The README text in Task 6 already follows this; keep it that way if you adjust it. Same for `values.yaml` comments.
 
 ---
 
@@ -18,30 +20,36 @@
 - Commit messages are plain. **No** `Co-Authored-By`, **no** "Generated with", no AI/Claude references.
 - Minimal comments: only where they carry context a reader can't get from the code.
 - No TODOs, stubs, or skipped/disabled tests. If a test fails, find the root cause.
+- Commit the spec revision that ships alongside this plan as-is; don't edit the spec during implementation.
 - Cluster commands that change state (`helm upgrade`, `kubectl create secret`, `kubectl create job`) are **shown to the user to run**. Read-only `kubectl get/exec ls` checks may be run by the implementer.
 
 ## Decisions pinned by this plan (the spec left them open)
 
 1. **rclone image tag: `1.76.1`.** Determined 2026-12-09 from Docker Hub (`hub.docker.com/v2/repositories/rclone/rclone/tags`: `1.76.1` is the newest non-floating release tag; `v1.76.1` does not exist on Docker Hub) and GitHub (`gh api repos/rclone/rclone/releases/latest` → `v1.76.1`, published 2026-12-09). Digest at that time: `sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134`. Image facts checked with `crane config`/`crane export`: Alpine, `/bin/sh` is busybox (no bash), `ENTRYPOINT ["rclone"]`, no `USER` (runs as root by default), `WORKDIR /data`. `rclone obscure -` (password on stdin) and busybox `set -o pipefail` were verified working in this image.
 2. **Source readability for UID 65534: confirmed readable** on the live pod `unifi/unifi-5677bff6d4-nrl5m` (2026-12-09): `/var/lib/unifi/backup` and `autobackup/` are `drwxr-xr-x 997:997`, files are `-rw-r--r-- 997:997` (`unifi` user is UID 997). Both volumes are NFSv4 (`nas-apps`). Task 1 re-checks this before relying on it.
-3. **Upload window = retention window.** When `retentionDays > 0`, `rclone copy` runs with `--max-age <N>d`. Without this, UniFi's own local retention (the live pod keeps monthly backups back to May 2026, older than 90 days) would make every run re-upload files that the same run's prune then deletes. This is a deliberate refinement of spec step 3; it does not weaken the safety skip (a stalled UniFi uploads nothing new, so the "no recent remote file" check still trips).
-4. **Template file name** follows the spec: `chart/templates/cronjob-offsite-backup.yaml` (it holds the ConfigMap and the CronJob).
-5. **Shell dialect:** `#!/bin/sh` with `# shellcheck disable=SC3040` on `set -o pipefail`. The rclone image's `/bin/sh` is busybox ash, which supports `pipefail`. `shellcheck shell=busybox` is not used because it needs shellcheck ≥ 0.10.0 and the GitHub `ubuntu-latest` runner ships 0.9.0.
-6. **`offsiteBackup.securityContext` replaces** the default container securityContext when non-empty (spec says "overrides"). Merging is avoided because Helm's `mergeOverwrite` cannot override `true` with `false` (e.g. `runAsNonRoot`).
-7. **Job tolerations** reuse the chart's top-level `.Values.tolerations`: the job must land on the UniFi pod's node, so it needs the same tolerations. No separate `offsiteBackup.nodeSelector`/`tolerations` values (podAffinity already decides the node).
-8. **Extra hardening not in the spec:** `automountServiceAccountToken: false` on the job pod; `jobTemplate.metadata.labels` carry the component label so `kubectl get jobs -l app.kubernetes.io/component=offsite-backup` works (including for jobs made with `kubectl create job --from`).
-9. **Plan code was dry-run on 2026-12-09** in a throwaway copy of the chart (outside the repo): the script, template, values block and both test scripts as written below pass `shellcheck` (0.11.0), `helm lint` (3.18.4, feature on and off), the render test, and the Docker smoke test against `rclone/rclone:1.76.1`. Expect them to pass unchanged.
-10. **Tests are committed and run in CI**, following the existing `chart-lint.yaml` pattern: `.github/scripts/test-offsite-backup-render.sh` (helm template + yq assertions) and `.github/scripts/test-offsite-backup-script.sh` (runs the real script in the pinned image against rclone's `local` backend, covering copy / retention / safety skip / crypt round-trip).
-11. **Chart version** bumps `0.2.16` → `0.2.17` (repo history uses patch bumps for features). Merging the bump to `main` triggers `chart-release.yaml`.
+3. **Upload window = retention window.** When `retentionDays > 0`, `rclone copy` runs with `--max-age <N>d`. Without this, UniFi's own local retention (the live pod keeps backups going back months) would make every run re-upload files that the same run's prune then deletes.
+4. **Weekly source, daily job.** UniFi only offers weekly autobackups. The CronJob stays daily (`30 3 * * *`): the copy is idempotent and cheap, picks up the weekly file within a day whatever weekday/time the user chose, and also catches upgrade backups (e.g. `10.6.106.unf`). Render-time `fail` when `0 < retentionDays < 8` (or negative): a window shorter than the weekly cadence plus a day would trip the safety check on a healthy install. Default 90 (~13 weekly copies).
+5. **Safety skip fails the run.** With `retentionDays > 0`, the script takes the newest remote modtime (`rclone lsf -R --files-only --format t --time-format unix | sort -n | tail -n 1`). If there is none, or it is older than N days, it skips the prune and exits 1 (after measuring remote size and pushing metrics). One listing serves both the safety check and the `newest_remote_object_timestamp_seconds` metric; this replaces the spec's original `lsf --max-age | wc -l` count with the same meaning.
+6. **Pushgateway push uses POST, never PUT.** Pushgateway PUT replaces the whole group; POST replaces only the metric names in the body. A failed run omits `last_success_timestamp_seconds` from its body, so with POST the previous success time survives, and `time() - last_success_timestamp_seconds` alerts stay correct. With PUT a single failure would erase it. Consequence, documented in README: metrics a failed run did not measure keep their last value. Grouping key: `/metrics/job/<job>/namespace/<release namespace>/instance/<release name>`. Push is `wget -q -T 10 --header 'Content-Type: text/plain; version=0.0.4' --post-file` (busybox wget in rclone 1.76.1 supports `--post-file`, `--header`, `-T`; verified). The push runs from an EXIT trap, so it happens on success and failure; a push failure logs `WARNING: failed to push metrics` and the script exits with the run's own status.
+7. **Transfer stats come from rclone's JSON log.** `rclone copy ... -v --use-json-log --stats 1h` always ends with one line holding `"stats":{..."bytes":N,..."transfers":N...}` (verified, including zero-transfer runs). The script tees that log (job logs are therefore JSON lines for the copy step), takes the last `"stats":{` line with `awk`, and reads the fields with `sed`. Remote totals come from `rclone size --json`.
+8. **Template file name** follows the spec: `chart/templates/cronjob-offsite-backup.yaml` (it holds the ConfigMap and the CronJob).
+9. **Shell dialect:** `#!/bin/sh` with file-level `# shellcheck disable=SC3040` (pipefail; busybox ash supports it) and `SC2329` (functions only called from the EXIT trap; shellcheck 0.11 flags them, 0.9 does not). `shellcheck shell=busybox` is not used because it needs shellcheck ≥ 0.10.0 and the GitHub `ubuntu-latest` runner ships 0.9.0.
+10. **`offsiteBackup.securityContext` replaces** the default container securityContext when non-empty. Merging is avoided because Helm's `mergeOverwrite` cannot override `true` with `false` (e.g. `runAsNonRoot`).
+11. **Job tolerations** reuse the chart's top-level `.Values.tolerations`: the job must land on the UniFi pod's node, so it needs the same tolerations.
+12. **Extra hardening not in the original spec:** `automountServiceAccountToken: false`; `jobTemplate.metadata.labels` carry the component label so `kubectl get jobs -l app.kubernetes.io/component=offsite-backup` works (including for `kubectl create job --from`).
+13. **No chart resources for alerting.** The user's cluster runs the prometheus-community chart without Prometheus Operator CRDs, so no PrometheusRule/ServiceMonitor. README shows plain Prometheus rules (validated with `promtool check rules`).
+14. **Plan code was dry-run on 2026-12-10** in a throwaway copy of the chart (outside the repo): the script, template, values block and both test scripts as written below pass `shellcheck` 0.11.0, `helm lint` 3.18.4 (feature off, and on with encryption and Pushgateway), the render test, and the Docker smoke test (rclone/rclone:1.76.1 + prom/pushgateway:v1.11.4, ~7 s once images are cached). Two deliberate template mutations were caught by the render test. Expect everything to pass unchanged.
+15. **Tests are committed and run in CI**, following the existing `chart-lint.yaml` pattern: `.github/scripts/test-offsite-backup-render.sh` (helm template + yq assertions) and `.github/scripts/test-offsite-backup-script.sh` (the real script in the pinned image against rclone's `local` backend and a real Pushgateway on a throwaway docker network: copy, retention, failing safety skip, crypt round-trip, metrics on success, POST preserving `last_success` across a failed run, unreachable Pushgateway only warning).
+16. **Chart version** bumps `0.2.16` → `0.2.17` (repo history uses patch bumps for features). Merging the bump to `main` triggers `chart-release.yaml`.
 
 ## File structure
 
 | File | Action | Responsibility |
 | --- | --- | --- |
 | `chart/values.yaml` | Modify (append after `unifiExporter`) | `offsiteBackup` values block |
-| `chart/files/offsite-backup.sh` | Create | Run logic: empty-source check, crypt password obscuring, copy, guarded prune, size report |
-| `chart/templates/cronjob-offsite-backup.yaml` | Create | `fail` validation, ConfigMap with the script, CronJob |
-| `.github/scripts/test-offsite-backup-script.sh` | Create | Docker smoke test of the script with a local-backend remote |
+| `chart/files/offsite-backup.sh` | Create | Run logic: empty-source check, crypt password obscuring, copy, guarded prune (fails when nothing recent), size report, Pushgateway push from an EXIT trap |
+| `chart/templates/cronjob-offsite-backup.yaml` | Create | `fail` validation (incl. retention ≥ 8, Pushgateway job), ConfigMap with the script, CronJob |
+| `.github/scripts/test-offsite-backup-script.sh` | Create | Docker smoke test of the script with a local-backend remote and a real Pushgateway |
 | `.github/scripts/test-offsite-backup-render.sh` | Create | `helm template` matrix + `fail` cases with yq assertions |
 | `.github/workflows/chart-lint.yaml` | Modify | Run shellcheck + both test scripts in CI |
 | `README.md` | Modify | New "Offsite backups (S3 / Cloudflare R2)" section; fix stale `/var/lib/unifi/data/backup` paths (line ~123 table row, line ~256 Autobackups section) |
@@ -89,59 +97,54 @@ Append to `chart/values.yaml` (keep one blank line before it):
 
 ```yaml
 
-# Optional offsite copy of the Network app's autobackups (/var/lib/unifi/backup)
-# to an S3-compatible bucket with rclone. Runs as a CronJob that mounts the
-# autobackup volume read-only on the UniFi pod's node. See "Offsite backups
-# (S3 / Cloudflare R2)" in the README.
+# Copy the Network app's autobackups (/var/lib/unifi/backup) to an S3 or R2
+# bucket. See "Offsite backups" in the README.
 offsiteBackup:
   enabled: false
-  # Schedule this after UniFi's own autobackup time
-  # (Network → Settings → System → Backups).
+  # Daily. UniFi makes autobackups weekly, so a daily run picks up each new one
+  # within a day, whatever day and time UniFi uses.
   schedule: "30 3 * * *"
   timeZone: Etc/UTC
-  # Required. Objects are written under <bucket>/<prefix>/.
+  # Required. Files go to <bucket>/<prefix>/.
   bucket: ""
   prefix: unifi
-  # rclone S3 provider: Cloudflare (R2), AWS, Minio, Wasabi, Other, ...
+  # rclone S3 provider: Cloudflare, AWS, Minio, Other, ...
   provider: Cloudflare
-  # R2 only has "auto".
   region: auto
-  # Remote files older than this many days are deleted, and local files older
-  # than this are not uploaded. Pruning is skipped when no remote file is newer
-  # than this, so a stalled UniFi cannot empty the bucket. 0 keeps everything.
+  # Delete offsite copies older than this many days. 0 keeps everything.
+  # Must be 0 or at least 8, because UniFi only backs up weekly.
   retentionDays: 90
   credentials:
     # Required. An existing Secret in the release namespace.
     existingSecret: ""
     accessKeyIdKey: accessKeyId
     secretAccessKeyKey: secretAccessKey
-    # Key holding the endpoint URL (R2: https://<account-id>.r2.cloudflarestorage.com).
-    # Set to "" to omit the endpoint, e.g. for AWS.
+    # Set to "" to leave out the endpoint (AWS).
     endpointKey: endpoint
-  # rclone crypt. Recommended: .unf files contain WiFi PSKs and RADIUS secrets.
-  # Losing the password makes the backups unrecoverable.
   encryption:
     enabled: false
-    # Empty = credentials.existingSecret.
+    # Empty uses credentials.existingSecret.
     existingSecret: ""
     passwordKey: cryptPassword
-    # Optional second password (rclone "salt"). If set, restores need it too.
     saltKey: ""
+  metrics:
+    pushgateway:
+      # Prometheus Pushgateway URL. Empty means no push.
+      url: ""
+      job: unifi_offsite_backup
   image:
     repository: rclone/rclone
     tag: "1.76.1"
     pullPolicy: IfNotPresent
   startingDeadlineSeconds: 3600
-  # Also bounds how long a run waits Pending when the UniFi pod is not running.
+  # Also how long a run waits for the UniFi pod before failing.
   activeDeadlineSeconds: 3600
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
-  # Replaces (does not merge with) the default container securityContext:
-  # runAsNonRoot, UID/GID 65534, read-only root filesystem, no privilege
-  # escalation, all capabilities dropped.
+  # Replaces the default: non-root (UID 65534), read-only root filesystem.
   securityContext: {}
   resources: {}
-  # Extra container env, e.g. RCLONE_EXCLUDE or RCLONE_S3_* tuning.
+  # Extra env, e.g. RCLONE_EXCLUDE.
   extraEnv: []
 ```
 
@@ -162,7 +165,7 @@ git commit -m "feat(chart): add offsiteBackup values"
 
 ---
 
-### Task 3: Backup script, with a smoke test written first
+### Task 3: Backup script and metrics push, with a smoke test written first
 
 **Files:**
 - Create: `.github/scripts/test-offsite-backup-script.sh`
@@ -175,17 +178,26 @@ Create `.github/scripts/test-offsite-backup-script.sh`:
 ```bash
 #!/usr/bin/env bash
 # Runs chart/files/offsite-backup.sh in the chart's pinned rclone image, with
-# the "s3" remote swapped for rclone's local backend. Needs docker and yq.
+# the "s3" remote swapped for rclone's local backend, and a real Pushgateway
+# on a throwaway docker network. Needs docker and yq.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 script="$repo/chart/files/offsite-backup.sh"
 image="$(yq '.offsiteBackup.image.repository' "$repo/chart/values.yaml"):$(yq '.offsiteBackup.image.tag' "$repo/chart/values.yaml")"
+pushgateway_image=prom/pushgateway:v1.11.4
 
 [ -f "$script" ] || { echo "missing $script" >&2; exit 1; }
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+net="offsite-smoke-$$"
+pgw="$net-pgw"
+cleanup() {
+	docker rm -f "$pgw" >/dev/null 2>&1 || true
+	docker network rm "$net" >/dev/null 2>&1 || true
+	rm -rf "$work"
+}
+trap cleanup EXIT
 failures=0
 status=0
 
@@ -209,7 +221,7 @@ run_script() {
 	shift
 	chmod -R a+rwX "$work"
 	set +e
-	docker run --rm --user 65534:65534 --read-only --tmpfs /tmp \
+	docker run --rm --network "$net" --user 65534:65534 --read-only --tmpfs /tmp \
 		-v "$script:/scripts/offsite-backup.sh:ro" \
 		-v "$src:/backup-src:ro" -v "$dest:/dest" -w /dest \
 		-e HOME=/tmp -e RCLONE_CONFIG=/dev/null \
@@ -220,6 +232,27 @@ run_script() {
 	status=$?
 	set -e
 }
+
+scrape() {
+	docker run --rm --network "$net" --entrypoint wget "$image" -qO- "http://$pgw:9091/metrics"
+}
+
+# metric NAME: value of unifi_offsite_backup_NAME in the smoke group, empty if absent.
+metric() {
+	scrape | awk -v n="unifi_offsite_backup_$1" \
+		'index($0, n "{") == 1 && /instance="smoke"/ && /namespace="ci"/ && /job="unifi_offsite_backup"/ { print $2 }'
+}
+
+push_env=(-e "PUSHGATEWAY_URL=http://$pgw:9091/" -e PUSHGATEWAY_JOB=unifi_offsite_backup
+	-e PUSHGATEWAY_NAMESPACE=ci -e PUSHGATEWAY_INSTANCE=smoke)
+
+docker network create "$net" >/dev/null
+docker run -d --name "$pgw" --network "$net" "$pushgateway_image" >/dev/null
+for _ in $(seq 1 30); do
+	scrape >/dev/null 2>&1 && break
+	sleep 1
+done
+scrape >/dev/null || { echo "pushgateway did not start" >&2; exit 1; }
 
 # Empty source is an alarm, not a no-op.
 new_case empty
@@ -251,7 +284,7 @@ run_script retention -e OFFSITE_RETENTION_DAYS=90
 [ ! -e "$dest/bucket/unifi/autobackup/old.unf" ] || fail retention "expired old.unf was uploaded"
 [ ! -e "$dest/bucket/unifi/autobackup/stale.unf" ] || fail retention "expired stale.unf was not pruned"
 
-# Safety skip: nothing recent on the remote means no prune.
+# Safety skip: nothing recent on the remote means no prune, and a failed run.
 new_case stalled
 mkdir -p "$src/autobackup" "$dest/bucket/unifi/autobackup"
 echo old >"$src/autobackup/old.unf"
@@ -259,8 +292,8 @@ make_old "$src/autobackup/old.unf"
 echo stale >"$dest/bucket/unifi/autobackup/stale.unf"
 make_old "$dest/bucket/unifi/autobackup/stale.unf"
 run_script stalled -e OFFSITE_RETENTION_DAYS=90
-[ "$status" -eq 0 ] || fail stalled "exit $status"
-grep -q 'skipping prune' "$work/stalled.log" || fail stalled "missing safety-skip warning"
+[ "$status" -ne 0 ] || fail stalled "expected non-zero exit"
+grep -q 'skipping prune' "$work/stalled.log" || fail stalled "missing safety-skip message"
 [ -f "$dest/bucket/unifi/autobackup/stale.unf" ] || fail stalled "stale.unf was pruned despite safety skip"
 
 # Crypt: ciphertext names and content on the remote, plaintext round-trip.
@@ -287,6 +320,54 @@ roundtrip=$(docker run --rm --user 65534:65534 --read-only --tmpfs /tmp \
 		rclone cat crypt:autobackup/a.unf')
 [ "$roundtrip" = secret-payload ] || fail crypt "round-trip got '$roundtrip'"
 
+# Pushgateway, successful run: every gauge pushed with the grouping labels.
+new_case push-ok
+mkdir -p "$src/autobackup"
+printf 'aaaa' >"$src/autobackup/a.unf"
+printf 'bbbbbb' >"$src/autobackup/b.unf"
+run_script push-ok -e OFFSITE_RETENTION_DAYS=90 "${push_env[@]}"
+[ "$status" -eq 0 ] || fail push-ok "exit $status"
+grep -q 'pushed metrics' "$work/push-ok.log" || fail push-ok "no push logged"
+scrape >"$work/push-ok.metrics"
+for name in last_run_timestamp_seconds last_success_timestamp_seconds last_run_success \
+	transferred_files transferred_bytes remote_objects remote_bytes prune_skipped \
+	newest_remote_object_timestamp_seconds; do
+	grep -qx "# TYPE unifi_offsite_backup_$name gauge" "$work/push-ok.metrics" || fail push-ok "no TYPE line for $name"
+	grep -q "^# HELP unifi_offsite_backup_$name " "$work/push-ok.metrics" || fail push-ok "no HELP line for $name"
+done
+[ "$(metric last_run_success)" = 1 ] || fail push-ok "last_run_success=$(metric last_run_success)"
+[ "$(metric transferred_files)" = 2 ] || fail push-ok "transferred_files=$(metric transferred_files)"
+[ "$(metric transferred_bytes)" = 10 ] || fail push-ok "transferred_bytes=$(metric transferred_bytes)"
+[ "$(metric remote_objects)" = 2 ] || fail push-ok "remote_objects=$(metric remote_objects)"
+[ "$(metric remote_bytes)" = 10 ] || fail push-ok "remote_bytes=$(metric remote_bytes)"
+[ "$(metric prune_skipped)" = 0 ] || fail push-ok "prune_skipped=$(metric prune_skipped)"
+[ -n "$(metric newest_remote_object_timestamp_seconds)" ] || fail push-ok "no newest_remote_object_timestamp_seconds"
+last_success=$(metric last_success_timestamp_seconds)
+[ -n "$last_success" ] || fail push-ok "no last_success_timestamp_seconds"
+
+# Pushgateway, failed run (safety skip): failure recorded, previous success time kept.
+new_case push-fail
+mkdir -p "$src/autobackup" "$dest/bucket/unifi/autobackup"
+echo old >"$src/autobackup/old.unf"
+make_old "$src/autobackup/old.unf"
+echo stale >"$dest/bucket/unifi/autobackup/stale.unf"
+make_old "$dest/bucket/unifi/autobackup/stale.unf"
+sleep 1
+run_script push-fail -e OFFSITE_RETENTION_DAYS=90 "${push_env[@]}"
+[ "$status" -ne 0 ] || fail push-fail "expected non-zero exit"
+[ "$(metric last_run_success)" = 0 ] || fail push-fail "last_run_success=$(metric last_run_success)"
+[ "$(metric prune_skipped)" = 1 ] || fail push-fail "prune_skipped=$(metric prune_skipped)"
+[ "$(metric transferred_files)" = 0 ] || fail push-fail "transferred_files=$(metric transferred_files)"
+[ "$(metric last_success_timestamp_seconds)" = "$last_success" ] || fail push-fail "last_success_timestamp_seconds changed on a failed run"
+
+# Unreachable Pushgateway: warning only, exit status unchanged.
+new_case push-down
+mkdir -p "$src/autobackup"
+echo one >"$src/autobackup/a.unf"
+run_script push-down -e OFFSITE_RETENTION_DAYS=90 "${push_env[@]}" -e "PUSHGATEWAY_URL=http://$net-nothing:9091"
+[ "$status" -eq 0 ] || fail push-down "exit $status; a push failure must not fail the run"
+grep -q 'WARNING: failed to push metrics' "$work/push-down.log" || fail push-down "missing push warning"
+
 if [ "$failures" -gt 0 ]; then
 	for log in "$work"/*.log; do
 		printf '==== %s\n' "$(basename "$log")" >&2
@@ -302,7 +383,7 @@ Then: `chmod +x .github/scripts/test-offsite-backup-script.sh`
 
 - [ ] **Step 2: Run it to verify it fails**
 
-Requires a running Docker daemon (needed output; implementer runs it).
+Requires a running Docker daemon (needed output; implementer runs it). The first run pulls `rclone/rclone:1.76.1` and `prom/pushgateway:v1.11.4`; the script creates and removes its own docker network and Pushgateway container.
 
 Run: `.github/scripts/test-offsite-backup-script.sh`
 Expected: FAIL with `missing .../chart/files/offsite-backup.sh` and exit 1.
@@ -315,16 +396,82 @@ Create `chart/files/offsite-backup.sh`:
 #!/bin/sh
 # Copies UniFi Network autobackups from /backup-src to the offsite remote.
 # Configured entirely through env by templates/cronjob-offsite-backup.yaml.
+# shellcheck disable=SC2329 # functions run from the EXIT trap
 # shellcheck disable=SC3040 # busybox ash (the rclone image's sh) supports pipefail
 set -euo pipefail
 
 src=/backup-src
 remote="${OFFSITE_REMOTE:?OFFSITE_REMOTE is not set}"
 retention="${OFFSITE_RETENTION_DAYS:-0}"
+copy_log=/tmp/rclone-copy.jsonl
+metrics_file=/tmp/metrics.prom
+prefix=unifi_offsite_backup
+
+# Filled in as they are measured; only measured values are pushed.
+transferred_files=""
+transferred_bytes=""
+remote_objects=""
+remote_bytes=""
+newest_remote=""
+prune_skipped=""
 
 log() {
 	printf '%s offsite-backup: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
 }
+
+# json_num KEY JSON: a numeric field from one line of rclone JSON output.
+json_num() {
+	printf '%s' "$2" | sed -n "s/.*\"$1\":\([0-9][0-9]*\).*/\1/p"
+}
+
+# gauge NAME HELP VALUE: one gauge in Prometheus text format; nothing if VALUE is empty.
+gauge() {
+	[ -n "$3" ] || return 0
+	printf '# HELP %s_%s %s\n# TYPE %s_%s gauge\n%s_%s %s\n' \
+		"$prefix" "$1" "$2" "$prefix" "$1" "$prefix" "$1" "$3"
+}
+
+push_metrics() {
+	now=$(date +%s)
+	if [ "$1" -eq 0 ]; then
+		success=1
+		last_success=$now
+	else
+		success=0
+		last_success=""
+	fi
+	{
+		gauge last_run_timestamp_seconds "Unix time the last run finished." "$now"
+		gauge last_success_timestamp_seconds "Unix time the last successful run finished." "$last_success"
+		gauge last_run_success "1 if the last run succeeded, else 0." "$success"
+		gauge transferred_files "Files uploaded by the last run." "$transferred_files"
+		gauge transferred_bytes "Bytes uploaded by the last run." "$transferred_bytes"
+		gauge remote_objects "Objects under the remote prefix after the last run." "$remote_objects"
+		gauge remote_bytes "Bytes under the remote prefix after the last run." "$remote_bytes"
+		gauge prune_skipped "1 if the last run skipped pruning because no remote file was recent." "$prune_skipped"
+		gauge newest_remote_object_timestamp_seconds "Modification time of the newest remote object." "$newest_remote"
+	} >"$metrics_file"
+	# POST replaces only the metric names sent, so a failed run (which omits
+	# last_success_timestamp_seconds) keeps the previous success time. PUT would erase it.
+	wget -q -T 10 -O /dev/null \
+		--header 'Content-Type: text/plain; version=0.0.4' \
+		--post-file "$metrics_file" \
+		"${PUSHGATEWAY_URL%/}/metrics/job/${PUSHGATEWAY_JOB}/namespace/${PUSHGATEWAY_NAMESPACE}/instance/${PUSHGATEWAY_INSTANCE}"
+}
+
+on_exit() {
+	rc=$?
+	trap - EXIT
+	if [ -n "${PUSHGATEWAY_URL:-}" ]; then
+		if push_metrics "$rc"; then
+			log "pushed metrics to $PUSHGATEWAY_URL"
+		else
+			log "WARNING: failed to push metrics to $PUSHGATEWAY_URL"
+		fi
+	fi
+	exit "$rc"
+}
+trap on_exit EXIT
 
 local_files=$(find "$src" -type f | wc -l)
 if [ "$local_files" -eq 0 ]; then
@@ -354,19 +501,35 @@ if [ "$retention" -gt 0 ]; then
 else
 	set --
 fi
-rclone copy "$src" "$dest" -v "$@"
+# JSON log so the final stats line can be read back for metrics.
+rclone copy "$src" "$dest" -v --use-json-log --stats 1h "$@" 2>&1 | tee "$copy_log"
+stats=$(awk '/"stats":\{/ { line = $0 } END { print line }' "$copy_log")
+transferred_files=$(json_num transfers "$stats")
+transferred_bytes=$(json_num bytes "$stats")
+log "uploaded ${transferred_files:-?} file(s), ${transferred_bytes:-?} bytes"
 
+newest_remote=$(rclone lsf -R --files-only --format t --time-format unix "$dest" | sort -n | tail -n 1)
+
+status=0
+prune_skipped=0
 if [ "$retention" -gt 0 ]; then
-	recent=$(rclone lsf -R --files-only --max-age "${retention}d" "$dest" | wc -l)
-	if [ "$recent" -eq 0 ]; then
-		log "WARNING: no remote file newer than ${retention}d; skipping prune. Is UniFi still writing autobackups?"
+	cutoff=$(($(date +%s) - retention * 86400))
+	if [ -z "$newest_remote" ] || [ "$newest_remote" -lt "$cutoff" ]; then
+		prune_skipped=1
+		status=1
+		log "ERROR: no remote file newer than ${retention}d; skipping prune. Is UniFi still writing autobackups?"
 	else
-		log "$recent remote file(s) newer than ${retention}d; pruning older files"
+		log "newest remote file is within ${retention}d; pruning older files"
 		rclone delete --min-age "${retention}d" -v "$dest"
 	fi
 fi
 
-rclone size "$dest"
+size=$(rclone size --json "$dest")
+remote_objects=$(json_num count "$size")
+remote_bytes=$(json_num bytes "$size")
+log "remote holds ${remote_objects:-?} object(s), ${remote_bytes:-?} bytes"
+
+exit "$status"
 ```
 
 - [ ] **Step 4: Shellcheck both files**
@@ -502,6 +665,7 @@ for backups in true false; do
 		eq "$f" "$(env_of RCLONE_CONFIG_S3_ENDPOINT) | .valueFrom.secretKeyRef.key" endpoint
 		eq "$f" "$(env_of OFFSITE_REMOTE) | .value" s3:unifi-bk/unifi
 		eq "$f" "$(env_of OFFSITE_RETENTION_DAYS) | .value" 90
+		eq "$f" "$(env_of PUSHGATEWAY_URL) | .name" ""
 		eq "$f" "$CTR | .volumeMounts[] | select(.name == \"backup-src\") | .mountPath" /backup-src
 		eq "$f" "$CTR | .volumeMounts[] | select(.name == \"backup-src\") | .readOnly" true
 		eq "$f" "$POD | .volumes[] | select(.name == \"backup-src\") | .persistentVolumeClaim.readOnly" true
@@ -567,6 +731,18 @@ eq misc.yaml "$CTR | .resources.limits.memory" 256Mi
 eq misc.yaml "$POD | .tolerations[0].key" dedicated
 eq misc.yaml "$CJ | .spec.timeZone" null
 
+# Pushgateway wiring.
+render pushgateway.yaml --namespace unifi \
+	--set offsiteBackup.metrics.pushgateway.url=http://pushgateway.prometheus.svc:9091
+eq pushgateway.yaml "$(env_of PUSHGATEWAY_URL) | .value" http://pushgateway.prometheus.svc:9091
+eq pushgateway.yaml "$(env_of PUSHGATEWAY_JOB) | .value" unifi_offsite_backup
+eq pushgateway.yaml "$(env_of PUSHGATEWAY_NAMESPACE) | .value" unifi
+eq pushgateway.yaml "$(env_of PUSHGATEWAY_INSTANCE) | .value" unifi
+
+# Smallest retention allowed with weekly autobackups.
+render retention-8.yaml --set offsiteBackup.retentionDays=8
+eq retention-8.yaml "$(env_of OFFSITE_RETENTION_DAYS) | .value" 8
+
 # securityContext override replaces the default outright.
 render secctx.yaml --set offsiteBackup.securityContext.runAsUser=0
 eq secctx.yaml "$CTR | .securityContext.runAsUser" 0
@@ -584,6 +760,16 @@ expect_fail "offsiteBackup.encryption.passwordKey is required" "${base[@]}" \
 expect_fail "offsiteBackup requires persistence.backups.enabled or persistence.data.enabled" "${base[@]}" \
 	--set offsiteBackup.bucket=unifi-bk --set offsiteBackup.credentials.existingSecret=unifi-offsite \
 	--set persistence.backups.enabled=false --set persistence.data.enabled=false
+
+expect_fail "offsiteBackup.retentionDays must be 0 or at least 8" "${base[@]}" \
+	--set offsiteBackup.bucket=unifi-bk --set offsiteBackup.credentials.existingSecret=unifi-offsite \
+	--set offsiteBackup.retentionDays=7
+expect_fail "offsiteBackup.retentionDays must be 0 or at least 8" "${base[@]}" \
+	--set offsiteBackup.bucket=unifi-bk --set offsiteBackup.credentials.existingSecret=unifi-offsite \
+	--set offsiteBackup.retentionDays=-1
+expect_fail "offsiteBackup.metrics.pushgateway.job is required" "${base[@]}" \
+	--set offsiteBackup.bucket=unifi-bk --set offsiteBackup.credentials.existingSecret=unifi-offsite \
+	--set offsiteBackup.metrics.pushgateway.url=http://pgw:9091 --set-string offsiteBackup.metrics.pushgateway.job=
 
 if ((failures > 0)); then
 	printf '%d failure(s)\n' "$failures" >&2
@@ -615,6 +801,13 @@ Create `chart/templates/cronjob-offsite-backup.yaml`:
 {{- end }}
 {{- if and $ob.encryption.enabled (not $ob.encryption.passwordKey) }}
 {{- fail "offsiteBackup.encryption.passwordKey is required when offsiteBackup.encryption.enabled is true" }}
+{{- end }}
+{{- $retention := int $ob.retentionDays -}}
+{{- if and (ne $retention 0) (lt $retention 8) }}
+{{- fail "offsiteBackup.retentionDays must be 0 or at least 8: UniFi makes autobackups weekly, so a shorter window fails healthy runs" }}
+{{- end }}
+{{- if and $ob.metrics.pushgateway.url (not $ob.metrics.pushgateway.job) }}
+{{- fail "offsiteBackup.metrics.pushgateway.job is required when offsiteBackup.metrics.pushgateway.url is set" }}
 {{- end }}
 {{- if not (or $p.backups.enabled $p.data.enabled) }}
 {{- fail "offsiteBackup requires persistence.backups.enabled or persistence.data.enabled: no volume holds the autobackups" }}
@@ -732,7 +925,7 @@ spec:
                 - name: OFFSITE_REMOTE
                   value: {{ $remote | quote }}
                 - name: OFFSITE_RETENTION_DAYS
-                  value: {{ int $ob.retentionDays | quote }}
+                  value: {{ $retention | quote }}
                 - name: OFFSITE_ENCRYPT
                   value: {{ if $ob.encryption.enabled }}"true"{{ else }}"false"{{ end }}
                 {{- if $ob.encryption.enabled }}
@@ -752,6 +945,16 @@ spec:
                       name: {{ $cryptSecret | quote }}
                       key: {{ $ob.encryption.saltKey | quote }}
                 {{- end }}
+                {{- end }}
+                {{- with $ob.metrics.pushgateway.url }}
+                - name: PUSHGATEWAY_URL
+                  value: {{ . | quote }}
+                - name: PUSHGATEWAY_JOB
+                  value: {{ $ob.metrics.pushgateway.job | quote }}
+                - name: PUSHGATEWAY_NAMESPACE
+                  value: {{ $.Release.Namespace | quote }}
+                - name: PUSHGATEWAY_INSTANCE
+                  value: {{ $.Release.Name | quote }}
                 {{- end }}
                 {{- with $ob.extraEnv }}
                 {{- toYaml . | nindent 16 }}
@@ -814,7 +1017,8 @@ Run:
 ```bash
 helm lint chart/
 helm lint chart/ --set offsiteBackup.enabled=true --set offsiteBackup.bucket=b \
-  --set offsiteBackup.credentials.existingSecret=s --set offsiteBackup.encryption.enabled=true
+  --set offsiteBackup.credentials.existingSecret=s --set offsiteBackup.encryption.enabled=true \
+  --set offsiteBackup.metrics.pushgateway.url=http://pushgateway:9091
 ```
 Expected: both `1 chart(s) linted, 0 chart(s) failed`.
 
@@ -891,7 +1095,7 @@ on:
         run: .github/scripts/test-offsite-backup-script.sh
 ```
 
-`ubuntu-latest` ships shellcheck, yq (mikefarah v4) and Docker, so no install steps are needed. The job's `timeout-minutes: 5` is enough: the smoke test pulls a ~30 MB image and runs six short containers.
+`ubuntu-latest` ships shellcheck, yq (mikefarah v4) and Docker, so no install steps are needed. The job's `timeout-minutes: 5` is enough: the smoke test pulls two small images (rclone, pushgateway) and runs about a dozen short containers (~7 s locally once pulled).
 
 - [ ] **Step 3: Validate the workflow YAML**
 
@@ -946,72 +1150,36 @@ To also ship autobackups off the cluster, see
 ````markdown
 ## Offsite backups (S3 / Cloudflare R2)
 
-The chart can copy the Network app's autobackups to any S3-compatible bucket
-on a schedule. It is off by default. Cloudflare R2 is the documented path;
-AWS S3, MinIO, Backblaze B2 (S3 API), Wasabi and others work through the same
-settings.
+The chart can copy UniFi's autobackups to an S3-compatible bucket once a day.
+It is off by default. The steps below use Cloudflare R2. Other providers work
+too.
 
-### What gets backed up
+It copies everything in `/var/lib/unifi/backup`: the `.unf` autobackups and
+any other files there. It does not copy MongoDB or other UOS data. To recover,
+you restore a `.unf` file.
 
-Everything under `/var/lib/unifi/backup`: the `autobackup/*.unf` files, their
-`autobackup_meta.json`, and anything else that sits in that directory (for
-example a `.unf` you downloaded manually). MongoDB and the rest of UOS state are
-**not** included; restoring a `.unf` into a fresh install is the recovery path.
+`.unf` files contain your WiFi passwords and other secrets. Turn on encryption.
 
-`.unf` files contain your WiFi passphrases, RADIUS secrets and admin
-accounts. Turn on encryption (below) unless the bucket is one you would
-trust with those in plain text.
+### How fresh the offsite copy is
 
-To leave large stray files out, pass an rclone filter through `extraEnv`:
+UniFi makes autobackups once a week. The job runs every day, so it picks up
+each new backup within a day, whatever day and time UniFi uses. The newest
+offsite copy is at most about 8 days old. If UniFi backs up less often, the
+copy is older by the same amount.
 
-```yaml
-offsiteBackup:
-  extraEnv:
-    - name: RCLONE_EXCLUDE
-      value: "*.tgz"
-```
+### 1. Turn on UniFi autobackups
 
-### Prerequisites
+In UniFi: **Network → Settings → System → Backups**, turn on Auto Backup.
 
-1. **Autobackups are on in UniFi.** Network → Settings → System → Backups →
-   enable Auto Backup and pick a schedule. The chart does not configure this.
-2. **Schedule the job after UniFi's backup time.** The default `30 3 * * *`
-   (UTC) suits a nightly UniFi backup earlier in the night. If UniFi backs up
-   weekly or monthly, a daily job is still fine; it uploads only what is new.
-3. **A volume holds the autobackups**: `persistence.backups.enabled: true`
-   (recommended) or the default `persistence.data.enabled: true`.
+### 2. Create an R2 bucket and token
 
-### Cloudflare R2 setup
+1. In Cloudflare, go to **R2 Object Storage → Create bucket**.
+2. Go to **R2 → Manage API tokens → Create API token**. Choose **Object Read &
+   Write** and limit it to your bucket.
+3. Copy the Access Key ID and Secret Access Key.
+4. Your endpoint is `https://<account-id>.r2.cloudflarestorage.com`.
 
-1. In the Cloudflare dashboard open **R2 Object Storage → Create bucket**. Name
-   it (for example `unifi-backups`). Location and storage class defaults are
-   fine.
-2. Open **R2 Object Storage → Manage API tokens → Create API token**
-   (an "Account API token" or "User API token" both work):
-   - Permissions: **Object Read & Write**.
-   - Specify bucket(s): **Apply to specific buckets only** → your bucket.
-   - Create, then copy the **Access Key ID** and **Secret Access Key**. They
-     are shown once.
-3. Note your endpoint: `https://<account-id>.r2.cloudflarestorage.com`. The
-   account ID is on the R2 overview page. Buckets created in a jurisdiction
-   use `https://<account-id>.eu.r2.cloudflarestorage.com` (or `.fedramp.`).
-
-A bucket-scoped token cannot list or create buckets. The chart sets rclone's
-`no_check_bucket` so that is not a problem.
-
-### Create the Secret
-
-In the release namespace:
-
-```bash
-kubectl -n unifi create secret generic unifi-offsite-backup \
-  --from-literal=accessKeyId='<access key id>' \
-  --from-literal=secretAccessKey='<secret access key>' \
-  --from-literal=endpoint='https://<account-id>.r2.cloudflarestorage.com'
-```
-
-With encryption, add a crypt password (and optionally a second "salt"
-password):
+### 3. Create the Secret
 
 ```bash
 kubectl -n unifi create secret generic unifi-offsite-backup \
@@ -1021,141 +1189,156 @@ kubectl -n unifi create secret generic unifi-offsite-backup \
   --from-literal=cryptPassword="$(openssl rand -base64 32)"
 ```
 
-> **Save the crypt password somewhere outside the cluster** (a password
-> manager). If the cluster and the Secret are lost, the backups cannot be
-> decrypted without it. There is no recovery.
+Keep a copy of the crypt password outside the cluster. Without it, the backups
+cannot be decrypted.
 
-The key names are configurable (`credentials.*Key`, `encryption.passwordKey`,
-`encryption.saltKey`), and `encryption.existingSecret` can point the crypt
-password at a different Secret, so this works with Secrets synced by External
-Secrets, Sealed Secrets, etc.
-
-### Values
+### 4. Set values
 
 ```yaml
 offsiteBackup:
   enabled: true
   bucket: unifi-backups
-  prefix: unifi              # objects go under unifi-backups/unifi/
   credentials:
     existingSecret: unifi-offsite-backup
   encryption:
     enabled: true
-  retentionDays: 90
 ```
 
 Other providers:
 
 | Provider | Values |
 | --- | --- |
-| AWS S3 | `provider: AWS`, `region: <bucket region>`, `credentials.endpointKey: ""` (no `endpoint` key needed in the Secret) |
-| MinIO | `provider: Minio`, `region: us-east-1` (or your MinIO region), endpoint in the Secret |
-| Backblaze B2, Wasabi, others | `provider: Other` (or the matching rclone provider name), the provider's region and endpoint |
+| AWS S3 | `provider: AWS`, `region: <region>`, `credentials.endpointKey: ""` |
+| MinIO | `provider: Minio`, endpoint in the Secret |
+| Others | `provider: Other`, region and endpoint from your provider |
 
-rclone's S3 options not exposed as values can be set with `extraEnv`
-(`RCLONE_S3_<OPTION>`), for example `RCLONE_S3_STORAGE_CLASS`.
+To skip some files, add an rclone filter:
+
+```yaml
+offsiteBackup:
+  extraEnv:
+    - name: RCLONE_EXCLUDE
+      value: "*.tgz"
+```
 
 ### Retention
 
-- Each run is an **additive** `rclone copy`. Deleting a file locally never
-  deletes it from the bucket.
-- With `retentionDays: N` (default 90), after a successful copy the job
-  deletes remote files older than N days, and it does not upload local files
-  older than N days (they would be deleted straight away). Age is the
-  backup file's modification time, which rclone preserves.
-- **Safety skip:** if the bucket holds no file newer than N days, the prune is
-  skipped and the log says `skipping prune`. A UniFi instance that silently
-  stopped writing backups therefore cannot age the bucket down to nothing.
-  Watch the job logs for this warning.
-- Pick N comfortably larger than UniFi's backup interval (for monthly UniFi
-  backups, 90 days keeps about three).
-- `retentionDays: 0` keeps everything. Combine it with a bucket lifecycle rule
-  (R2: bucket → Settings → Object lifecycle rules) if you prefer the provider
-  to expire objects.
+- The job only adds files. Deleting a backup in UniFi does not delete it
+  offsite.
+- Offsite copies older than `retentionDays` (default 90, about 13 weekly
+  backups) are deleted. Local files that old are not uploaded.
+- If no offsite copy is newer than `retentionDays`, the job deletes nothing and
+  fails. This usually means UniFi has stopped making backups.
+- `retentionDays` must be 0 (keep everything) or at least 8.
+- Each backup is about 100-200 KB, so 90 days takes a few MB.
 
-### Scheduling and storage notes
-
-- The job mounts the autobackup volume **read-only** and must run on the same
-  node as the UniFi pod to attach a `ReadWriteOnce` volume. It uses a required
-  pod affinity to the UniFi pod and inherits the chart's `tolerations`.
-- If UniFi is not running, the job pod stays Pending until
-  `activeDeadlineSeconds` (default 1 hour) and the Job fails, which is
-  visible in `kubectl get jobs`.
-- `ReadWriteOncePod` volumes cannot be shared with a second pod and are **not
-  supported**. `ReadWriteMany` (e.g. NFS) works.
-- The container runs as UID 65534 with a read-only root filesystem. The files
-  UniFi writes are world-readable (`0644`), so this works by default. If your
-  storage makes them unreadable to that UID, override the securityContext
-  (it replaces the default entirely):
-
-  ```yaml
-  offsiteBackup:
-    securityContext:
-      runAsUser: 997          # the "unifi" user inside UOS
-      runAsGroup: 997
-      runAsNonRoot: true
-      readOnlyRootFilesystem: true
-      allowPrivilegeEscalation: false
-      capabilities:
-        drop: [ALL]
-  ```
-
-### Operations
-
-Run a backup now instead of waiting for the schedule (CronJob name is
-`<fullname>-offsite-backup`; with release `unifi` and no overrides,
-`unifi-unifi-os-server-offsite-backup`):
+### Check that it works
 
 ```bash
-kubectl -n unifi create job --from=cronjob/unifi-unifi-os-server-offsite-backup offsite-backup-manual
-kubectl -n unifi logs -f job/offsite-backup-manual
-kubectl -n unifi delete job offsite-backup-manual
-```
-
-Check recent runs:
-
-```bash
+kubectl -n unifi create job --from=cronjob/<fullname>-offsite-backup offsite-backup-now
+kubectl -n unifi logs -f job/offsite-backup-now
 kubectl -n unifi get cronjob,jobs -l app.kubernetes.io/component=offsite-backup
 ```
 
-A failed Job means one of: no files in the source directory, an rclone error
-(credentials, endpoint, bucket), or the pod never scheduled. The pod log says
-which.
+`<fullname>` is `<release>-unifi-os-server`, or your `fullnameOverride`.
 
-### Restoring from the bucket
+The job runs on the same node as the UniFi pod. It fails if UniFi is not
+running. `ReadWriteOncePod` volumes are not supported.
 
-Install [rclone](https://rclone.org/install/) on any machine and configure it
-with environment variables, the same way the job does (nothing is written to
-disk):
+The job runs as UID 65534. If it cannot read the backup files, set
+`offsiteBackup.securityContext`. It replaces the default.
+
+### Alerting
+
+There are two kinds of alert:
+
+- **Job alerts** tell you the backup job is failing. They use kube-state-metrics.
+- **Data alerts** tell you the newest offsite copy is too old. They need the
+  Pushgateway metrics below.
+
+Example Prometheus rules (for the prometheus-community chart, put them under
+`serverFiles.alerting_rules.yml`):
+
+```yaml
+groups:
+  - name: unifi-offsite-backup
+    rules:
+      - alert: UnifiOffsiteBackupJobNotSucceeding
+        expr: time() - kube_cronjob_status_last_successful_time{cronjob=~".*-offsite-backup"} > 26 * 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: The UniFi offsite backup job has not succeeded in 26 hours.
+      - alert: UnifiOffsiteBackupJobFailed
+        expr: |
+          kube_job_status_failed > 0
+            and on (namespace, job_name) kube_job_owner{owner_kind="CronJob", owner_name=~".*-offsite-backup"}
+            and on (namespace, job_name) (time() - kube_job_created < 86400)
+        labels:
+          severity: warning
+        annotations:
+          summary: A UniFi offsite backup job failed.
+      - alert: UnifiOffsiteBackupStale
+        expr: time() - unifi_offsite_backup_newest_remote_object_timestamp_seconds > 8 * 86400
+        labels:
+          severity: warning
+        annotations:
+          summary: The newest offsite UniFi backup is more than 8 days old.
+```
+
+The 26-hour rule is about the daily job. The 8-day rule is about the data:
+UniFi backs up weekly, plus one day of slack.
+
+### Pushgateway metrics (optional)
+
+```yaml
+offsiteBackup:
+  metrics:
+    pushgateway:
+      url: http://<pushgateway-service>.<namespace>.svc:9091
+```
+
+After every run, whether it worked or not, the job pushes these gauges. They
+are grouped by `job`, `namespace` and `instance` (the release name). If the
+push fails, the job logs a warning and its result does not change.
+
+| Metric (`unifi_offsite_backup_` prefix) | Meaning |
+| --- | --- |
+| `last_run_timestamp_seconds` | When the last run ended |
+| `last_success_timestamp_seconds` | When the last successful run ended |
+| `last_run_success` | 1 if the last run worked, else 0 |
+| `transferred_files`, `transferred_bytes` | Uploaded by the last run |
+| `remote_objects`, `remote_bytes` | Total stored offsite |
+| `prune_skipped` | 1 if deletes were skipped because no offsite copy was recent |
+| `newest_remote_object_timestamp_seconds` | Time of the newest offsite copy |
+
+If a run fails early, metrics it did not measure keep their last value.
+Prometheus must scrape the Pushgateway with `honor_labels: true`. The
+prometheus-community chart does this already.
+
+### Restore
+
+Install [rclone](https://rclone.org/install/), then:
 
 ```bash
 export RCLONE_CONFIG=/dev/null
-export RCLONE_CONFIG_S3_TYPE=s3
-export RCLONE_CONFIG_S3_PROVIDER=Cloudflare
-export RCLONE_CONFIG_S3_REGION=auto
+export RCLONE_CONFIG_S3_TYPE=s3 RCLONE_CONFIG_S3_PROVIDER=Cloudflare RCLONE_CONFIG_S3_REGION=auto
 export RCLONE_CONFIG_S3_ACCESS_KEY_ID='<access key id>'
 export RCLONE_CONFIG_S3_SECRET_ACCESS_KEY='<secret access key>'
 export RCLONE_CONFIG_S3_ENDPOINT='https://<account-id>.r2.cloudflarestorage.com'
 
-# Unencrypted
+# Without encryption:
 rclone lsf -R s3:unifi-backups/unifi/autobackup/
 rclone copy s3:unifi-backups/unifi/autobackup/<file>.unf ./
-```
 
-Encrypted backups go through a `crypt` remote layered on top:
-
-```bash
-export RCLONE_CONFIG_CRYPT_TYPE=crypt
-export RCLONE_CONFIG_CRYPT_REMOTE=s3:unifi-backups/unifi
+# With encryption (add RCLONE_CONFIG_CRYPT_PASSWORD2 if you set a salt):
+export RCLONE_CONFIG_CRYPT_TYPE=crypt RCLONE_CONFIG_CRYPT_REMOTE=s3:unifi-backups/unifi
 export RCLONE_CONFIG_CRYPT_PASSWORD="$(rclone obscure '<crypt password>')"
-# Only if you set encryption.saltKey:
-# export RCLONE_CONFIG_CRYPT_PASSWORD2="$(rclone obscure '<salt>')"
-
 rclone lsf -R crypt:autobackup/
 rclone copy crypt:autobackup/<file>.unf ./
 ```
 
-Then load the `.unf` as described in
+Then load the file as described in
 [Restoring a legacy controller `.unf` backup](#restoring-a-legacy-controller-unf-backup).
 ````
 
@@ -1235,31 +1418,42 @@ kubectl -n unifi create secret generic unifi-offsite-backup \
   --from-literal=cryptPassword="$(openssl rand -base64 32)"
 ```
 
-- [ ] **Step 3 (user): Upgrade with the feature enabled**
+- [ ] **Step 3: Find the Pushgateway service** (read-only, implementer may run)
+
+```bash
+kubectl -n prometheus get svc -o wide | grep -i pushgateway
+```
+Use its name and port as `<pushgateway-svc>:<port>` below (prometheus-community default: `prometheus-prometheus-pushgateway:9091`).
+
+- [ ] **Step 4 (user): Upgrade with the feature enabled**
+
+UniFi's weekly autobackup runs at 06:30 UTC on this install, so the job runs daily at 07:30 UTC.
 
 ```bash
 helm -n unifi upgrade unifi ./chart --reset-then-reuse-values \
   --set offsiteBackup.enabled=true \
   --set offsiteBackup.bucket=<bucket> \
   --set offsiteBackup.credentials.existingSecret=unifi-offsite-backup \
-  --set offsiteBackup.encryption.enabled=true
+  --set offsiteBackup.encryption.enabled=true \
+  --set-string offsiteBackup.schedule='30 7 * * *' \
+  --set offsiteBackup.metrics.pushgateway.url=http://<pushgateway-svc>.prometheus.svc:<port>
 ```
 `--reset-then-reuse-values` (Helm ≥ 3.14) keeps the release's values while taking the new chart's defaults; plain `--reuse-values` would drop the new `offsiteBackup.*` defaults (image, keys) and render a broken CronJob. Alternatively use `-f <the user's values file>` plus the `--set` flags. The UniFi pod template carries only `selectorLabels` + component, so the chart version bump does not restart UniFi.
 
-- [ ] **Step 4 (user): Trigger and watch a run**
+- [ ] **Step 5 (user): Trigger and watch a run**
 
 ```bash
 kubectl -n unifi create job --from=cronjob/<fullname>-offsite-backup offsite-backup-manual
 kubectl -n unifi get pod -l job-name=offsite-backup-manual -o wide   # same NODE as the UniFi pod
 kubectl -n unifi logs -f job/offsite-backup-manual
 ```
-Expected log: `N local file(s) under /backup-src`, `destination s3:<bucket>/unifi (encrypted)`, rclone `Copied (new)` lines, `... pruning older files` or no prune line, then `rclone size` totals. Job `Complete`.
+Expected log: `N local file(s) under /backup-src`, `destination s3:<bucket>/unifi (encrypted)`, rclone JSON log lines with `"msg":"Copied (new)"`, `uploaded N file(s), N bytes`, `newest remote file is within 90d; pruning older files`, `remote holds N object(s), N bytes`, `pushed metrics to ...`. Job `Complete`.
 
-- [ ] **Step 5 (user): Verify objects in R2 and a crypt round-trip**
+- [ ] **Step 6 (user): Verify objects in R2, a crypt round-trip, and the metrics**
 
-In the R2 dashboard the bucket shows encrypted object names under `unifi/`. Then, on a workstation, follow README "Restoring from the bucket" (encrypted) to `rclone lsf -R crypt:autobackup/` and `rclone copy` one `.unf` down; confirm its size matches the original on the pod (`kubectl -n unifi exec <unifi-pod> -- ls -l /var/lib/unifi/backup/autobackup`).
+In the R2 dashboard the bucket shows encrypted object names under `unifi/`. Then, on a workstation, follow README "Restore" (encrypted) to `rclone lsf -R crypt:autobackup/` and `rclone copy` one `.unf` down; confirm its size matches the original on the pod (`kubectl -n unifi exec <unifi-pod> -- ls -l /var/lib/unifi/backup/autobackup`). In Prometheus, query `unifi_offsite_backup_last_run_success` (expect `1`) and `time() - unifi_offsite_backup_newest_remote_object_timestamp_seconds` (expect under 8 days). Optionally add the README alert rules to the prometheus-community values.
 
-- [ ] **Step 6 (user): Clean up the manual job**
+- [ ] **Step 7 (user): Clean up the manual job**
 
 ```bash
 kubectl -n unifi delete job offsite-backup-manual
@@ -1281,11 +1475,13 @@ No commit for this task.
 | `checksum/script` annotation | 4 |
 | Hardened non-root securityContext, `HOME=/tmp`, `/tmp` emptyDir, overridable | 4 |
 | UID 65534 readability verified on live pod | 1 |
-| Script steps 1-5 (empty check, crypt obscure, copy, guarded prune, size) | 3 |
+| Script steps 1-5 (empty check, crypt obscure, copy, guarded prune that fails the run, size) | 3 |
+| Pushgateway push on success and failure, POST semantics, push failure only warns | 3 (smoke test), 4 (env wiring) |
+| Weekly source cadence: daily schedule, retention ≥ 8 `fail` | 2, 4 |
 | rclone env-only config table, optional endpoint | 4 |
 | Crypt remote env, separate Secret, optional salt | 4 |
 | Values block | 2 |
-| `fail` validations (4 cases) | 4 |
-| README section items 1-9 + stale path fixes | 6 |
+| `fail` validations (bucket, secret, passwordKey, no volume, retention < 8, Pushgateway job) | 4 |
+| README section (incl. freshness, alerting, Pushgateway) + stale path fixes | 6 |
 | `helm lint`, template matrix, fail cases, shellcheck | 3, 4, 5, 7 |
 | Live R2 test incl. crypt round-trip | 8 |
