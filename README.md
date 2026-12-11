@@ -362,12 +362,13 @@ offsiteBackup:
 ### Check that it works
 
 ```bash
-kubectl -n unifi create job --from=cronjob/<fullname>-offsite-backup offsite-backup-now
+kubectl -n unifi get cronjob -l app.kubernetes.io/component=offsite-backup
+kubectl -n unifi create job --from=cronjob/<name> offsite-backup-now
 kubectl -n unifi logs -f job/offsite-backup-now
-kubectl -n unifi get cronjob,jobs -l app.kubernetes.io/component=offsite-backup
+kubectl -n unifi get jobs -l app.kubernetes.io/component=offsite-backup
 ```
 
-`<fullname>` is `<release>-unifi-os-server`, or your `fullnameOverride`.
+`<name>` is the CronJob name from the first command.
 
 The job runs on the same node as the UniFi pod. It fails if UniFi is not
 running. `ReadWriteOncePod` volumes are not supported.
@@ -398,7 +399,7 @@ groups:
           summary: The UniFi offsite backup job has not succeeded in 26 hours.
       - alert: UnifiOffsiteBackupJobFailed
         expr: |
-          kube_job_status_failed > 0
+          kube_job_status_condition{condition="Failed",status="true"} == 1
             and on (namespace, job_name) kube_job_owner{owner_kind="CronJob", owner_name=~".*-offsite-backup"}
             and on (namespace, job_name) (time() - kube_job_created < 86400)
         labels:
@@ -406,15 +407,15 @@ groups:
         annotations:
           summary: A UniFi offsite backup job failed.
       - alert: UnifiOffsiteBackupStale
-        expr: time() - unifi_offsite_backup_newest_remote_object_timestamp_seconds > 8 * 86400
+        expr: time() - unifi_offsite_backup_newest_remote_object_timestamp_seconds > 9 * 86400
         labels:
           severity: warning
         annotations:
-          summary: The newest offsite UniFi backup is more than 8 days old.
+          summary: The newest offsite UniFi backup is more than 9 days old.
 ```
 
-The 26-hour rule is about the daily job. The 8-day rule is about the data:
-UniFi backs up weekly, plus one day of slack.
+The 26-hour rule is about the daily job. The 9-day rule is about the data:
+UniFi backs up weekly, the job can take a day to copy it, plus one day of slack.
 
 ### Pushgateway metrics (optional)
 
