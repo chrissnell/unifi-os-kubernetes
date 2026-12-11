@@ -20,7 +20,7 @@
 - Commit messages are plain. **No** `Co-Authored-By`, **no** "Generated with", no AI/Claude references.
 - Minimal comments: only where they carry context a reader can't get from the code.
 - No TODOs, stubs, or skipped/disabled tests. If a test fails, find the root cause.
-- Commit the spec revision that ships alongside this plan as-is; don't edit the spec during implementation.
+- The spec and this plan are already committed (`bf3cb96`). Don't edit the spec during implementation.
 - Cluster commands that change state (`helm upgrade`, `kubectl create secret`, `kubectl create job`) are **shown to the user to run**. Read-only `kubectl get/exec ls` checks may be run by the implementer.
 
 ## Decisions pinned by this plan (the spec left them open)
@@ -1095,7 +1095,11 @@ on:
         run: .github/scripts/test-offsite-backup-script.sh
 ```
 
-`ubuntu-latest` ships shellcheck, yq (mikefarah v4) and Docker, so no install steps are needed. The job's `timeout-minutes: 5` is enough: the smoke test pulls two small images (rclone, pushgateway) and runs about a dozen short containers (~7 s locally once pulled).
+`ubuntu-latest` ships shellcheck, yq (mikefarah v4) and Docker, so no install steps are needed.
+
+- [ ] **Step 2b: Raise the job timeout**
+
+In the `lint` job change `timeout-minutes: 5` to `timeout-minutes: 10`. The smoke test pulls two images on a cold runner and runs about a dozen containers; 5 minutes leaves little room for a slow registry pull on top of the existing steps.
 
 - [ ] **Step 3: Validate the workflow YAML**
 
@@ -1404,7 +1408,9 @@ git commit -m "chore(chart): bump chart to 0.2.17"
 
 **Files:** none. Present these commands to the user; do not run the mutating ones yourself.
 
-The live release is `unifi` in namespace `unifi`, using `existingClaim: unifi-backups` / `unifi-data` with `persistence.backups.enabled: true`. Its pods are named `unifi-...`, so it likely sets `fullnameOverride: unifi`; check with `helm -n unifi get values unifi` (read-only, implementer may run) and adjust the CronJob name below (`<fullname>-offsite-backup`).
+The live release is `unifi` in namespace `unifi`, deployed with `-f ~/kube/apps/unifi/values.yaml` (not a git repo). That file sets `fullnameOverride: unifi` and `persistence.backups.enabled: true` with `existingClaim: unifi-backups`, so the CronJob is `unifi-offsite-backup` and the source is the root of the `unifi-backups` PVC.
+
+**Image pinning trap.** Released charts have `image.digest` stamped in by `chart-release.yaml`; the in-repo `chart/values.yaml` keeps it empty. Upgrading the live release from `./chart` without a digest renders `ghcr.io/chrissnell/unifi-os-server:5.1.42` instead of the pinned `@sha256:...`. That changes the UniFi pod template and triggers a `Recreate` rollout (controller downtime, possibly a different image). Step 4 therefore pins the digest the live pod already runs.
 
 - [ ] **Step 1 (user): Create the R2 bucket and token** per the README section.
 
@@ -1425,12 +1431,32 @@ kubectl -n prometheus get svc -o wide | grep -i pushgateway
 ```
 Use its name and port as `<pushgateway-svc>:<port>` below (prometheus-community default: `prometheus-prometheus-pushgateway:9091`).
 
-- [ ] **Step 4 (user): Upgrade with the feature enabled**
+- [ ] **Step 4a: Read the live image digest** (read-only, implementer may run)
+
+```bash
+kubectl -n unifi get deploy unifi -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+```
+Expected: `ghcr.io/chrissnell/unifi-os-server@sha256:<64 hex>`. Use the `sha256:...` part as `<digest>` below.
+
+- [ ] **Step 4b: Confirm the upgrade leaves the UniFi Deployment alone** (read-only, implementer may run)
+
+```bash
+mkdir -p scratch
+helm -n unifi get manifest unifi \
+  | yq 'select(.kind == "Deployment") | .spec.template' > scratch/live-podtemplate.yaml
+helm template unifi ./chart -n unifi -f ~/kube/apps/unifi/values.yaml --set image.digest=<digest> \
+  --show-only templates/deployment.yaml | yq '.spec.template' > scratch/new-podtemplate.yaml
+diff scratch/live-podtemplate.yaml scratch/new-podtemplate.yaml && echo POD_TEMPLATE_UNCHANGED
+```
+Expected: `POD_TEMPLATE_UNCHANGED`. If there is any diff, stop and show it to the user; the upgrade would restart UniFi.
+
+- [ ] **Step 4c (user): Upgrade with the feature enabled**
 
 UniFi's weekly autobackup runs at 06:30 UTC on this install, so the job runs daily at 07:30 UTC.
 
 ```bash
-helm -n unifi upgrade unifi ./chart --reset-then-reuse-values \
+helm -n unifi upgrade unifi ./chart -f ~/kube/apps/unifi/values.yaml \
+  --set image.digest=<digest> \
   --set offsiteBackup.enabled=true \
   --set offsiteBackup.bucket=<bucket> \
   --set offsiteBackup.credentials.existingSecret=unifi-offsite-backup \
@@ -1438,12 +1464,12 @@ helm -n unifi upgrade unifi ./chart --reset-then-reuse-values \
   --set-string offsiteBackup.schedule='30 7 * * *' \
   --set offsiteBackup.metrics.pushgateway.url=http://<pushgateway-svc>.prometheus.svc:<port>
 ```
-`--reset-then-reuse-values` (Helm ≥ 3.14) keeps the release's values while taking the new chart's defaults; plain `--reuse-values` would drop the new `offsiteBackup.*` defaults (image, keys) and render a broken CronJob. Alternatively use `-f <the user's values file>` plus the `--set` flags. The UniFi pod template carries only `selectorLabels` + component, so the chart version bump does not restart UniFi.
+The `--set` flags are temporary for the live test. After the chart is released, move the `offsiteBackup` block into `~/kube/apps/unifi/values.yaml` and deploy the released tarball as usual; that drops the manual `image.digest`.
 
 - [ ] **Step 5 (user): Trigger and watch a run**
 
 ```bash
-kubectl -n unifi create job --from=cronjob/<fullname>-offsite-backup offsite-backup-manual
+kubectl -n unifi create job --from=cronjob/unifi-offsite-backup offsite-backup-manual
 kubectl -n unifi get pod -l job-name=offsite-backup-manual -o wide   # same NODE as the UniFi pod
 kubectl -n unifi logs -f job/offsite-backup-manual
 ```
