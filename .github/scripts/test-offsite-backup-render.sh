@@ -106,7 +106,7 @@ for backups in true false; do
 		eq "$f" "$CTR | .volumeMounts[] | select(.name == \"backup-src\") | .readOnly" true
 		eq "$f" "$POD | .volumes[] | select(.name == \"backup-src\") | .persistentVolumeClaim.readOnly" true
 		eq "$f" "$POD | .volumes[] | select(.name == \"scripts\") | .configMap.name" unifi-unifi-os-server-offsite-backup
-		eq "$f" 'select(.kind == "ConfigMap") | .data."offsite-backup.sh" | test("rclone copy")' true
+		eq "$f" 'select(.kind == "ConfigMap") | .data."offsite-backup.sh" | test("run_rclone - copy ")' true
 
 		if [[ $backups == true ]]; then
 			eq "$f" "$POD | .volumes[] | select(.name == \"backup-src\") | .persistentVolumeClaim.claimName" unifi-unifi-os-server-backups

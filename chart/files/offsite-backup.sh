@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copies UniFi Network autobackups from /backup-src to the offsite remote.
 # Configured entirely through env by templates/cronjob-offsite-backup.yaml.
-# shellcheck disable=SC2317,SC2329 # functions run from the EXIT trap
+# shellcheck disable=SC2317,SC2329 # functions run from traps
 # shellcheck disable=SC3040 # busybox ash (the rclone image's sh) supports pipefail
 set -euo pipefail
 
@@ -19,6 +19,9 @@ remote_objects=""
 remote_bytes=""
 newest_remote=""
 prune_skipped=""
+
+child=""
+copying=""
 
 log() {
 	printf '%s offsite-backup: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
@@ -64,9 +67,45 @@ push_metrics() {
 		"${PUSHGATEWAY_URL%/}/metrics/job/${PUSHGATEWAY_JOB}/namespace/${PUSHGATEWAY_NAMESPACE}/instance/${PUSHGATEWAY_INSTANCE}"
 }
 
+# run_rclone OUT ARGS...: rclone with stdout to OUT ("-" for the job log). Runs in
+# the background because the TERM trap can interrupt wait, not a foreground child.
+run_rclone() {
+	out=$1
+	shift
+	if [ "$out" = - ]; then
+		rclone "$@" &
+	else
+		rclone "$@" >"$out" &
+	fi
+	child=$!
+	wait "$child"
+	child=""
+}
+
+# Copy output goes to $copy_log for the stats; echo it to the job log once,
+# including when the copy failed or was killed.
+flush_copy_log() {
+	[ -n "$copying" ] || return 0
+	copying=""
+	cat "$copy_log" 2>/dev/null || true
+}
+
+# As PID 1, sh ignores SIGTERM unless trapped, and the EXIT trap would never run.
+on_term() {
+	trap - TERM INT
+	if [ -n "$child" ]; then
+		kill "$child" 2>/dev/null || true
+		wait "$child" || true
+	fi
+	flush_copy_log
+	log "ERROR: terminated"
+	exit 143
+}
+
 on_exit() {
 	rc=$?
 	trap - EXIT
+	flush_copy_log
 	if [ -n "${PUSHGATEWAY_URL:-}" ]; then
 		url_safe=${PUSHGATEWAY_URL#*://}
 		url_safe=${url_safe#*@}
@@ -79,6 +118,7 @@ on_exit() {
 	exit "$rc"
 }
 trap on_exit EXIT
+trap on_term TERM INT
 
 local_files=$(find "$src" -path "$src/lost+found" -prune -o -type f -print | wc -l)
 if [ "$local_files" -eq 0 ]; then
@@ -109,13 +149,16 @@ else
 	set --
 fi
 # JSON log so the final stats line can be read back for metrics.
-rclone copy "$src" "$dest" --exclude '/lost+found/**' -v --use-json-log --stats 1h "$@" 2>&1 | tee "$copy_log"
+copying=1
+run_rclone - copy "$src" "$dest" --exclude '/lost+found/**' -v --use-json-log --stats 1h --log-file "$copy_log" "$@"
+flush_copy_log
 stats=$(awk '/"stats":\{/ { line = $0 } END { print line }' "$copy_log")
 transferred_files=$(json_num transfers "$stats")
 transferred_bytes=$(json_num bytes "$stats")
 log "uploaded ${transferred_files:-?} file(s), ${transferred_bytes:-?} bytes"
 
-newest_remote=$(rclone lsf -R --files-only --format t --time-format unix "$dest" | sort -n | tail -n 1)
+run_rclone /tmp/lsf.txt lsf -R --files-only --format t --time-format unix "$dest"
+newest_remote=$(sort -n /tmp/lsf.txt | tail -n 1)
 
 status=0
 prune_skipped=0
@@ -127,11 +170,12 @@ if [ "$retention" -gt 0 ]; then
 		log "ERROR: no remote file newer than ${retention}d; skipping prune. Is UniFi still writing autobackups?"
 	else
 		log "newest remote file is within ${retention}d; pruning older files"
-		rclone delete --min-age "${retention}d" -v "$dest"
+		run_rclone - delete --min-age "${retention}d" -v "$dest"
 	fi
 fi
 
-size=$(rclone size --json "$dest")
+run_rclone /tmp/size.json size --json "$dest"
+size=$(cat /tmp/size.json)
 remote_objects=$(json_num count "$size")
 remote_bytes=$(json_num bytes "$size")
 log "remote holds ${remote_objects:-?} object(s), ${remote_bytes:-?} bytes"

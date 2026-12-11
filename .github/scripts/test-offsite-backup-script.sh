@@ -16,7 +16,7 @@ chmod a+rx "$work"
 net="offsite-smoke-$$"
 pgw="$net-pgw"
 cleanup() {
-	docker rm -f "$pgw" >/dev/null 2>&1 || true
+	docker rm -f "$net-terminated" "$pgw" >/dev/null 2>&1 || true
 	docker network rm "$net" >/dev/null 2>&1 || true
 	docker run --rm -v "$work:/w" --entrypoint /bin/sh "$image" -c 'rm -rf /w/*' >/dev/null 2>&1 || true
 	rm -rf "$work" || true
@@ -40,26 +40,31 @@ new_case() {
 	chmod -R a+rwX "$work/$1"
 }
 
-# run_script NAME [docker args...]: sets $status, log in $work/NAME.log.
+# script_args [docker args...]: sets $args for running the script on $src and $dest.
 # The container runs as 65534: open up $src, and hand $dest to 65534 (rclone's
 # local backend sets directory times, which only the owner may do).
-run_script() {
-	local name=$1
-	shift
+script_args() {
 	chmod -R a+rwX "$src"
 	if [ -n "${LOSTFOUND_PRIVATE:-}" ]; then
 		docker run --rm --user 0 -v "$src:/s" --entrypoint /bin/sh "$image" -c 'chown 0:0 /s/lost+found && chmod 700 /s/lost+found'
 	fi
 	docker run --rm --user 0 -v "$dest:/d" --entrypoint chown "$image" -R 65534:65534 /d
+	args=(--network "$net" --user 65534:65534 --read-only --tmpfs /tmp
+		-v "$script:/scripts/offsite-backup.sh:ro"
+		-v "$src:/backup-src:ro" -v "$dest:/dest" -w /dest
+		-e HOME=/tmp -e RCLONE_CONFIG=/dev/null
+		-e RCLONE_CONFIG_S3_TYPE=local
+		-e OFFSITE_REMOTE=s3:bucket/unifi
+		"$@" --entrypoint /bin/sh "$image" /scripts/offsite-backup.sh)
+}
+
+# run_script NAME [docker args...]: sets $status, log in $work/NAME.log.
+run_script() {
+	local name=$1
+	shift
+	script_args "$@"
 	set +e
-	docker run --rm --network "$net" --user 65534:65534 --read-only --tmpfs /tmp \
-		-v "$script:/scripts/offsite-backup.sh:ro" \
-		-v "$src:/backup-src:ro" -v "$dest:/dest" -w /dest \
-		-e HOME=/tmp -e RCLONE_CONFIG=/dev/null \
-		-e RCLONE_CONFIG_S3_TYPE=local \
-		-e OFFSITE_REMOTE=s3:bucket/unifi \
-		"$@" --entrypoint /bin/sh "$image" /scripts/offsite-backup.sh \
-		>"$work/$name.log" 2>&1
+	docker run --rm "${args[@]}" >"$work/$name.log" 2>&1
 	status=$?
 	set -e
 }
@@ -204,6 +209,28 @@ run_script push-fail -e OFFSITE_RETENTION_DAYS=90 "${push_env[@]}"
 [ "$(metric prune_skipped)" = 1 ] || fail push-fail "prune_skipped=$(metric prune_skipped)"
 [ "$(metric transferred_files)" = 0 ] || fail push-fail "transferred_files=$(metric transferred_files)"
 [ "$(metric last_success_timestamp_seconds)" = "$last_success" ] || fail push-fail "last_success_timestamp_seconds changed on a failed run"
+
+# Terminated mid-copy (activeDeadlineSeconds, node drain): failure pushed on SIGTERM.
+new_case terminated
+prev_run=$(metric last_run_timestamp_seconds)
+head -c 2000000 /dev/zero >"$src/big.unf"
+script_args -e OFFSITE_RETENTION_DAYS=90 -e RCLONE_BWLIMIT=10k "${push_env[@]}"
+docker run -d --name "$net-terminated" "${args[@]}" >/dev/null
+for _ in $(seq 1 20); do
+	docker logs "$net-terminated" 2>&1 | grep -q 'local file(s) under' && break
+	sleep 0.5
+done
+sleep 1
+docker stop -t 10 "$net-terminated" >/dev/null
+status=$(docker wait "$net-terminated")
+docker logs "$net-terminated" >"$work/terminated.log" 2>&1
+docker rm "$net-terminated" >/dev/null
+[ "$status" -eq 143 ] || fail terminated "exit $status, want 143 (137 means SIGTERM was ignored)"
+grep -q 'ERROR: terminated' "$work/terminated.log" || fail terminated "missing terminated message"
+grep -q 'pushed metrics' "$work/terminated.log" || fail terminated "no push logged"
+[ "$(metric last_run_timestamp_seconds)" != "$prev_run" ] || fail terminated "last_run_timestamp_seconds not updated"
+[ "$(metric last_run_success)" = 0 ] || fail terminated "last_run_success=$(metric last_run_success)"
+[ "$(metric last_success_timestamp_seconds)" = "$last_success" ] || fail terminated "last_success_timestamp_seconds changed on a terminated run"
 
 # Unreachable Pushgateway: warning only, exit status unchanged.
 new_case push-down
