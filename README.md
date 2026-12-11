@@ -120,7 +120,7 @@ snapshotted, and restored independently:
 | --------- | ------------------------------ | ----------------------------------------------------- |
 | `data`    | `/persistent`, `/data`, `/srv`, `/var/lib/unifi`, `/var/log`, `/etc/rabbitmq/ssl` | UOS app state, configs, logs, RabbitMQ certs |
 | `mongo`   | `/var/lib/mongodb`             | Bundled MongoDB datadir                               |
-| `backups` | `/var/lib/unifi/data/backup`   | Network app autobackups (optional, off by default)    |
+| `backups` | `/var/lib/unifi/backup`        | Network app autobackups (optional, off by default)    |
 
 ### Container requirements
 
@@ -253,7 +253,7 @@ that device.
 
 ## Autobackups
 
-UOS Network app autobackups land in `/var/lib/unifi/data/backup/autobackup/`
+UOS Network app autobackups land in `/var/lib/unifi/backup/autobackup/`
 inside the container. By default that directory is on the `data` PVC, so
 backups persist with the rest of UOS state.
 
@@ -271,6 +271,202 @@ persistence:
 Now autobackups can live on different (typically slower, cheaper, more
 frequently-snapshotted) storage from the rest of UOS state. Snapshot or
 replicate that PVC on its own schedule.
+
+To also ship autobackups off the cluster, see
+[Offsite backups (S3 / Cloudflare R2)](#offsite-backups-s3--cloudflare-r2).
+
+## Offsite backups (S3 / Cloudflare R2)
+
+The chart can copy UniFi's autobackups to an S3-compatible bucket once a day.
+It is off by default. The steps below use Cloudflare R2. Other providers work
+too.
+
+It copies everything in `/var/lib/unifi/backup`: the `.unf` autobackups and
+any other files there. It does not copy MongoDB or other UOS data. To recover,
+you restore a `.unf` file.
+
+`.unf` files contain your WiFi passwords and other secrets. Turn on encryption.
+
+### How fresh the offsite copy is
+
+UniFi makes autobackups once a week. The job runs every day, so it picks up
+each new backup within a day, whatever day and time UniFi uses. The newest
+offsite copy is at most about 8 days old. If UniFi backs up less often, the
+copy is older by the same amount.
+
+### 1. Turn on UniFi autobackups
+
+In UniFi: **Network → Settings → System → Backups**, turn on Auto Backup.
+
+### 2. Create an R2 bucket and token
+
+1. In Cloudflare, go to **R2 Object Storage → Create bucket**.
+2. Go to **R2 → Manage API tokens → Create API token**. Choose **Object Read &
+   Write** and limit it to your bucket.
+3. Copy the Access Key ID and Secret Access Key.
+4. Your endpoint is `https://<account-id>.r2.cloudflarestorage.com`.
+
+### 3. Create the Secret
+
+```bash
+kubectl -n unifi create secret generic unifi-offsite-backup \
+  --from-literal=accessKeyId='<access key id>' \
+  --from-literal=secretAccessKey='<secret access key>' \
+  --from-literal=endpoint='https://<account-id>.r2.cloudflarestorage.com' \
+  --from-literal=cryptPassword="$(openssl rand -base64 32)"
+```
+
+Keep a copy of the crypt password outside the cluster. Without it, the backups
+cannot be decrypted.
+
+### 4. Set values
+
+```yaml
+offsiteBackup:
+  enabled: true
+  bucket: unifi-backups
+  credentials:
+    existingSecret: unifi-offsite-backup
+  encryption:
+    enabled: true
+```
+
+Other providers:
+
+| Provider | Values |
+| --- | --- |
+| AWS S3 | `provider: AWS`, `region: <region>`, `credentials.endpointKey: ""` |
+| MinIO | `provider: Minio`, endpoint in the Secret |
+| Others | `provider: Other`, region and endpoint from your provider |
+
+To skip some files, add an rclone filter:
+
+```yaml
+offsiteBackup:
+  extraEnv:
+    - name: RCLONE_EXCLUDE
+      value: "*.tgz"
+```
+
+### Retention
+
+- The job only adds files. Deleting a backup in UniFi does not delete it
+  offsite.
+- Offsite copies older than `retentionDays` (default 90, about 13 weekly
+  backups) are deleted. Local files that old are not uploaded.
+- If no offsite copy is newer than `retentionDays`, the job deletes nothing and
+  fails. This usually means UniFi has stopped making backups.
+- `retentionDays` must be 0 (keep everything) or at least 8.
+- Each backup is about 100-200 KB, so 90 days takes a few MB.
+
+### Check that it works
+
+```bash
+kubectl -n unifi create job --from=cronjob/<fullname>-offsite-backup offsite-backup-now
+kubectl -n unifi logs -f job/offsite-backup-now
+kubectl -n unifi get cronjob,jobs -l app.kubernetes.io/component=offsite-backup
+```
+
+`<fullname>` is `<release>-unifi-os-server`, or your `fullnameOverride`.
+
+The job runs on the same node as the UniFi pod. It fails if UniFi is not
+running. `ReadWriteOncePod` volumes are not supported.
+
+The job runs as UID 65534. If it cannot read the backup files, set
+`offsiteBackup.securityContext`. It replaces the default.
+
+### Alerting
+
+There are two kinds of alert:
+
+- **Job alerts** tell you the backup job is failing. They use kube-state-metrics.
+- **Data alerts** tell you the newest offsite copy is too old. They need the
+  Pushgateway metrics below.
+
+Example Prometheus rules (for the prometheus-community chart, put them under
+`serverFiles.alerting_rules.yml`):
+
+```yaml
+groups:
+  - name: unifi-offsite-backup
+    rules:
+      - alert: UnifiOffsiteBackupJobNotSucceeding
+        expr: time() - kube_cronjob_status_last_successful_time{cronjob=~".*-offsite-backup"} > 26 * 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: The UniFi offsite backup job has not succeeded in 26 hours.
+      - alert: UnifiOffsiteBackupJobFailed
+        expr: |
+          kube_job_status_failed > 0
+            and on (namespace, job_name) kube_job_owner{owner_kind="CronJob", owner_name=~".*-offsite-backup"}
+            and on (namespace, job_name) (time() - kube_job_created < 86400)
+        labels:
+          severity: warning
+        annotations:
+          summary: A UniFi offsite backup job failed.
+      - alert: UnifiOffsiteBackupStale
+        expr: time() - unifi_offsite_backup_newest_remote_object_timestamp_seconds > 8 * 86400
+        labels:
+          severity: warning
+        annotations:
+          summary: The newest offsite UniFi backup is more than 8 days old.
+```
+
+The 26-hour rule is about the daily job. The 8-day rule is about the data:
+UniFi backs up weekly, plus one day of slack.
+
+### Pushgateway metrics (optional)
+
+```yaml
+offsiteBackup:
+  metrics:
+    pushgateway:
+      url: http://<pushgateway-service>.<namespace>.svc:9091
+```
+
+After every run, whether it worked or not, the job pushes these gauges. They
+are grouped by `job`, `namespace` and `instance` (the release name). If the
+push fails, the job logs a warning and its result does not change.
+
+| Metric (`unifi_offsite_backup_` prefix) | Meaning |
+| --- | --- |
+| `last_run_timestamp_seconds` | When the last run ended |
+| `last_success_timestamp_seconds` | When the last successful run ended |
+| `last_run_success` | 1 if the last run worked, else 0 |
+| `transferred_files`, `transferred_bytes` | Uploaded by the last run |
+| `remote_objects`, `remote_bytes` | Total stored offsite |
+| `prune_skipped` | 1 if deletes were skipped because no offsite copy was recent |
+| `newest_remote_object_timestamp_seconds` | Time of the newest offsite copy |
+
+If a run fails early, metrics it did not measure keep their last value.
+Prometheus must scrape the Pushgateway with `honor_labels: true`. The
+prometheus-community chart does this already.
+
+### Restore
+
+Install [rclone](https://rclone.org/install/), then:
+
+```bash
+export RCLONE_CONFIG=/dev/null
+export RCLONE_CONFIG_S3_TYPE=s3 RCLONE_CONFIG_S3_PROVIDER=Cloudflare RCLONE_CONFIG_S3_REGION=auto
+export RCLONE_CONFIG_S3_ACCESS_KEY_ID='<access key id>'
+export RCLONE_CONFIG_S3_SECRET_ACCESS_KEY='<secret access key>'
+export RCLONE_CONFIG_S3_ENDPOINT='https://<account-id>.r2.cloudflarestorage.com'
+
+# Without encryption:
+rclone lsf -R s3:unifi-backups/unifi/autobackup/
+rclone copy s3:unifi-backups/unifi/autobackup/<file>.unf ./
+
+# With encryption (add RCLONE_CONFIG_CRYPT_PASSWORD2 if you set a salt):
+export RCLONE_CONFIG_CRYPT_TYPE=crypt RCLONE_CONFIG_CRYPT_REMOTE=s3:unifi-backups/unifi
+export RCLONE_CONFIG_CRYPT_PASSWORD="$(rclone obscure '<crypt password>')"
+rclone lsf -R crypt:autobackup/
+rclone copy crypt:autobackup/<file>.unf ./
+```
+
+Then load the file as described in
+[Restoring a legacy controller `.unf` backup](#restoring-a-legacy-controller-unf-backup).
 
 ## Building locally
 
