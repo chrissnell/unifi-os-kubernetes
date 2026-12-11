@@ -41,7 +41,8 @@ new_case() {
 }
 
 # run_script NAME [docker args...]: sets $status, log in $work/NAME.log.
-# The container runs as 65534: open up what the host created, skip what it owns.
+# The container runs as 65534: open up $src, and hand $dest to 65534 (rclone's
+# local backend sets directory times, which only the owner may do).
 run_script() {
 	local name=$1
 	shift
@@ -49,7 +50,7 @@ run_script() {
 	if [ -n "${LOSTFOUND_PRIVATE:-}" ]; then
 		docker run --rm --user 0 -v "$src:/s" --entrypoint /bin/sh "$image" -c 'chown 0:0 /s/lost+found && chmod 700 /s/lost+found'
 	fi
-	find "$dest" -user "$(id -u)" -exec chmod a+rwX {} +
+	docker run --rm --user 0 -v "$dest:/d" --entrypoint chown "$image" -R 65534:65534 /d
 	set +e
 	docker run --rm --network "$net" --user 65534:65534 --read-only --tmpfs /tmp \
 		-v "$script:/scripts/offsite-backup.sh:ro" \
