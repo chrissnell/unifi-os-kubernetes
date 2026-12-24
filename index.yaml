@@ -31,58 +31,6 @@ entries:
       artifacthub.io/category: networking
       artifacthub.io/license: MIT
     apiVersion: v2
-    appVersion: 6.0.24
-    created: "2026-12-24T05:43:34.004481511Z"
-    description: Self-hosted UniFi OS Server for Kubernetes
-    digest: c0aaa12ce242939cace29fb7634f5be0562fab3ba125ee2af7e94d7a09f04cd1
-    home: https://github.com/chrissnell/unifi-os-kubernetes
-    icon: https://avatars.githubusercontent.com/u/4292837?s=200&v=4
-    keywords:
-    - unifi
-    - ubiquiti
-    - networking
-    - controller
-    kubeVersion: '>=1.25.0-0'
-    maintainers:
-    - name: Chris Snell
-      url: https://github.com/chrissnell
-    name: unifi-os-server
-    sources:
-    - https://github.com/chrissnell/unifi-os-kubernetes
-    type: application
-    urls:
-    - https://github.com/chrissnell/unifi-os-kubernetes/releases/download/chart-0.2.21/unifi-os-server-0.2.21.tgz
-    version: 0.2.21
-  - annotations:
-      artifacthub.io/category: networking
-      artifacthub.io/license: MIT
-    apiVersion: v2
-    appVersion: 6.0.24
-    created: "2026-12-15T21:28:14.953962368Z"
-    description: Self-hosted UniFi OS Server for Kubernetes
-    digest: b74d2b4a23e17bacc6e443697763033213e37fe8af2bf89b674aa4e31b3c0c84
-    home: https://github.com/chrissnell/unifi-os-kubernetes
-    icon: https://avatars.githubusercontent.com/u/4292837?s=200&v=4
-    keywords:
-    - unifi
-    - ubiquiti
-    - networking
-    - controller
-    kubeVersion: '>=1.25.0-0'
-    maintainers:
-    - name: Chris Snell
-      url: https://github.com/chrissnell
-    name: unifi-os-server
-    sources:
-    - https://github.com/chrissnell/unifi-os-kubernetes
-    type: application
-    urls:
-    - https://github.com/chrissnell/unifi-os-kubernetes/releases/download/chart-0.2.19/unifi-os-server-0.2.19.tgz
-    version: 0.2.19
-  - annotations:
-      artifacthub.io/category: networking
-      artifacthub.io/license: MIT
-    apiVersion: v2
     appVersion: 5.1.42
     created: "2026-12-11T07:53:52.1154936Z"
     description: Self-hosted UniFi OS Server for Kubernetes
