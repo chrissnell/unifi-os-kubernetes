@@ -506,6 +506,22 @@ shared a mutable `appVersion` tag (e.g. `0.2.8` and `0.2.9` both pinned
 in-repo `values.yaml` leaves `image.digest` empty so local/dev checkouts
 still float on the `appVersion` tag.
 
+## Upgrading from chart 0.2.18 or earlier
+
+UOS Server 6.x keeps Network app data in `/data/unifi/data` instead of
+`/var/lib/unifi`. On first boot of chart 0.2.22 or later, the container
+copies your data to the new location and logs each step with a
+`[network-data-migration]` prefix. Network 11 then converts it to its new
+database format, which can take several minutes. The old copy in
+`/var/lib/unifi` is left in place.
+
+Charts 0.2.19 to 0.2.21 skip this copy, so the Network app starts empty.
+If you upgraded to one of them, upgrade to 0.2.22 or later and check the
+container log. If it reports data in both locations, set
+`UNIFI_FORCE_LEGACY_MIGRATION=true` (Helm: `extraEnv`) and restart to
+switch back to your original data. The data in `/data/unifi/data` is
+renamed, not deleted. Remove the variable once the Network app is healthy.
+
 ## Network app updates
 
 The image bakes in the Network app at the version Ubiquiti ships with

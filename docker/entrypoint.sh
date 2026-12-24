@@ -95,6 +95,85 @@ for cluster in "$DATA_DIR"/postgresql/*/*/; do
 done
 fix_postgres_owner /var/log/postgresql
 
+# 5b. Move Network app data to where UOS 6.x expects it.
+# UOS 5.x linked /usr/lib/unifi/data to /var/lib/unifi; UOS 6.x links it to
+# /data/unifi/data. Without this the first 6.x boot finds no data and the
+# Network app starts as a fresh install. The legacy copy is left in place.
+LEGACY_NET_DIR=/var/lib/unifi
+NET_DIR="$(readlink /usr/lib/unifi/data 2>/dev/null || true)"
+NET_DIR="${NET_DIR:-$LEGACY_NET_DIR}"
+NET_MARKER="$NET_DIR/.migrated-from-var-lib-unifi"
+
+netlog()  { echo "[network-data-migration] $*"; }
+netwarn() { echo "[network-data-migration] WARNING: $*" >&2; }
+netfail() { echo "[network-data-migration] ERROR: $*" >&2; exit 1; }
+
+migrate_legacy_network_data() {
+    [ "$NET_DIR" != "$LEGACY_NET_DIR" ] || return 0
+    [ -d "$LEGACY_NET_DIR/db" ] || return 0
+    [ ! -e "$NET_MARKER" ] || return 0
+
+    if [ -e "$NET_DIR" ]; then
+        if [ -d "$NET_DIR/db" ] && [ "${UNIFI_FORCE_LEGACY_MIGRATION:-false}" != "true" ]; then
+            netwarn "Network data exists in both $LEGACY_NET_DIR (legacy) and $NET_DIR (current)."
+            netwarn "An earlier upgrade to UOS 6.x probably started the Network app as a fresh install."
+            netwarn "Leaving both untouched. The Network app will use $NET_DIR."
+            netwarn "To replace it with the legacy data, set UNIFI_FORCE_LEGACY_MIGRATION=true and restart."
+            netwarn "The current $NET_DIR is then renamed, not deleted."
+            netwarn "To keep the current data and silence this warning: touch $NET_MARKER"
+            return 0
+        fi
+        local aside
+        aside="$NET_DIR.pre-migration-$(date +%Y%m%d%H%M%S)"
+        netlog "Moving existing $NET_DIR aside to $aside"
+        mv "$NET_DIR" "$aside" || netfail "could not move $NET_DIR aside"
+    fi
+
+    netlog "UOS 6.x keeps Network app data in $NET_DIR instead of $LEGACY_NET_DIR."
+    netlog "Copying legacy data ($(du -sh "$LEGACY_NET_DIR/db" | cut -f1) database) to $NET_DIR"
+    local staging="$NET_DIR.migrating" item name
+    rm -rf "$staging"
+    mkdir -p "$staging" || netfail "could not create $staging"
+    for item in "$LEGACY_NET_DIR"/* "$LEGACY_NET_DIR"/.[!.]*; do
+        [ -e "$item" ] || continue
+        name="$(basename "$item")"
+        case "$name" in
+            backup|db.corrupt-*|lost+found) continue ;;
+        esac
+        netlog "  copying $name"
+        cp -a "$item" "$staging/" || netfail "copy of $item failed; nothing was changed in $LEGACY_NET_DIR"
+    done
+    chown -R unifi:unifi "$staging" || netfail "could not chown $staging"
+    mv "$staging" "$NET_DIR" || netfail "could not move $staging into place"
+    touch "$NET_MARKER"
+    netlog "Copy complete. On this boot the Network app converts the data to its new"
+    netlog "format; this can take several minutes. Progress: $(dirname "$NET_DIR")/logs/migration.log"
+    netlog "The legacy copy in $LEGACY_NET_DIR is untouched and can be removed once"
+    netlog "the Network app is confirmed healthy."
+}
+
+# Keep Network autobackups on /var/lib/unifi/backup (the backups volume and
+# the offsite backup job read from there).
+link_network_backups() {
+    [ "$NET_DIR" != "$LEGACY_NET_DIR" ] || return 0
+    [ -d "$LEGACY_NET_DIR/backup" ] || return 0
+    local dst="$NET_DIR/backup"
+    [ ! -L "$dst" ] || return 0
+    mkdir -p "$NET_DIR"
+    chown unifi:unifi "$NET_DIR"
+    if [ -d "$dst" ]; then
+        netlog "Moving Network backups from $dst to $LEGACY_NET_DIR/backup"
+        cp -a --update=none "$dst/." "$LEGACY_NET_DIR/backup/" || netfail "could not copy backups from $dst"
+        rm -rf "$dst"
+    fi
+    ln -s "$LEGACY_NET_DIR/backup" "$dst"
+    chown -h unifi:unifi "$dst"
+    netlog "Linked $dst -> $LEGACY_NET_DIR/backup"
+}
+
+migrate_legacy_network_data
+link_network_backups
+
 # 6. Synology-specific systemd unit overrides (DSM cgroup quirks).
 SYS_VENDOR="/sys/class/dmi/id/sys_vendor"
 if { [ -f "$SYS_VENDOR" ] && grep -q Synology "$SYS_VENDOR"; } \
@@ -149,15 +228,19 @@ for svc in ulp-go ucs-agent unifi-directory uid-agent unifi-credential-server \
 done
 
 # 8. Optional: pin system_ip in unifi network properties.
-UNIFI_SYSTEM_PROPERTIES="/var/lib/unifi/system.properties"
+UNIFI_SYSTEM_PROPERTIES="$NET_DIR/system.properties"
 if [ -n "${UOS_SYSTEM_IP:-}" ]; then
     echo "Setting system_ip=$UOS_SYSTEM_IP in $UNIFI_SYSTEM_PROPERTIES"
-    mkdir -p "$(dirname "$UNIFI_SYSTEM_PROPERTIES")"
+    if [ ! -d "$NET_DIR" ]; then
+        mkdir -p "$NET_DIR"
+        chown unifi:unifi "$NET_DIR"
+    fi
     if [ -f "$UNIFI_SYSTEM_PROPERTIES" ] && grep -q '^system_ip=' "$UNIFI_SYSTEM_PROPERTIES"; then
         sed -i "s|^system_ip=.*|system_ip=$UOS_SYSTEM_IP|" "$UNIFI_SYSTEM_PROPERTIES"
     else
         echo "system_ip=$UOS_SYSTEM_IP" >> "$UNIFI_SYSTEM_PROPERTIES"
     fi
+    chown unifi:unifi "$UNIFI_SYSTEM_PROPERTIES"
 fi
 
 exec /sbin/init
