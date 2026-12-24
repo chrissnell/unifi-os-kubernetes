@@ -1,0 +1,15 @@
+# No privileged container: SYS_ADMIN only, default seccomp, private cgroup namespace.
+# Do NOT set allowPrivilegeEscalation: false -- UOS's services need sudo and user switching.
+securityContext:
+  privileged: false
+  capabilities:
+    add:
+      - SYS_ADMIN
+  seccompProfile:
+    type: RuntimeDefault
+cgroupHostPath:
+  enabled: false
+command:
+  - sh
+  - -c
+  - mount -o remount,bind,rw /sys/fs/cgroup && exec /usr/local/bin/uos-entrypoint.sh
