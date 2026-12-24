@@ -78,6 +78,23 @@ mkdir -p /var/lib/mongodb
 chown -R mongodb:mongodb /var/lib/mongodb || true
 chmod 0770 /var/lib/mongodb || true
 
+#
+# Fix/adjust ownership to prevent issues when the postgres users id changed
+# Based on https://github.com/chrissnell/unifi-os-kubernetes/issues/41
+#
+fix_postgres_owner() {
+    local path="$1"
+    [ -d "$path" ] || return 0
+    find "$path" \( ! -user postgres -o ! -group postgres \) \
+        -exec chown -h postgres:postgres {} + \
+        || echo "WARNING: could not fix PostgreSQL ownership in $path" >&2
+}
+
+for cluster in "$DATA_DIR"/postgresql/*/*/; do
+    fix_postgres_owner "$cluster"
+done
+fix_postgres_owner /var/log/postgresql
+
 # 6. Synology-specific systemd unit overrides (DSM cgroup quirks).
 SYS_VENDOR="/sys/class/dmi/id/sys_vendor"
 if { [ -f "$SYS_VENDOR" ] && grep -q Synology "$SYS_VENDOR"; } \
