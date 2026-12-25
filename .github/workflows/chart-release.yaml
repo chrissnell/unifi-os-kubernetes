@@ -147,5 +147,6 @@ jobs:
           charts_dir: .
           config: .github/cr.yaml
           skip_existing: "true"
+          oci_registry_url: oci://ghcr.io/${{ github.repository_owner }}/charts
         env:
           CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
